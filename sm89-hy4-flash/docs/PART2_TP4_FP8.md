@@ -31,10 +31,10 @@ lspci -t
 
 TP4 下每 `1 MiB/卡` 显存约折合 **`124.3` 个 KV tokens**。经精确逐项 MiB 对账，两种 `PREFILL_CHUNK` 取舍如下：
 
-| 档位 | `PREFILL_CHUNK` | 单卡固定占用 | **GPU KV 池 (`pure`)** | 100K–200K Prefill | **1 / 2 / 4 并发 Decode（硬件）** |
+| 档位 | `PREFILL_CHUNK` | 单卡固定占用 | **GPU KV 池** | 100K–200K Prefill | **1 / 2 / 4 并发 Decode** |
 |---|---:|---:|---:|---:|---:|
-| **极速档（默认）** | **`8192`** | `42,890 MiB`（`Graph pool 1,354 MiB`） | **`556,032 tokens`** (+56 GiB RAM) | **`9,834 / 9,534 t/s`** | **`165.7 / 273.6 / 444.3 t/s`** |
-| **超长文档** | **`4096`** | `~42,146 MiB`（省 **`744 MiB/卡`**） | **`~648,000+ tokens`** (+56 GiB RAM) | ~9,200–9,400 t/s | **`165.7 / 273.6 / 444.3 t/s`（零损失！）** |
+| **极速档（默认）** | **`8192`** | `42,890 MiB`（`Graph pool 1,354 MiB`） | **`556,032 tokens`** (+56 GiB RAM) | **9,834 / 9,534 tokens/s** | **165 / 273 / 444 tokens/s** |
+| **超长文档** | **`4096`** | `~42,146 MiB`（省 **`744 MiB/卡`**） | **`~648,000+ tokens`** (+56 GiB RAM) | ~9,200–9,400 tokens/s | **165 / 273 / 444 tokens/s（零损失！）** |
 
 > 两种档位均叠加了 `HY4_SHARDED_EMBEDDING=1`（`-531 MiB/卡`）与官方 `Flare v0.7.3` ELF64 自动栈裁剪（`stack 64 B`，`-175 MiB/卡`），且 **Decode 速度完全一致**。如果你主要需要 500K–640K 超长上下文，直接设 `PREFILL_CHUNK=4096` 导出即可！
 
@@ -109,10 +109,10 @@ python sm89-hy4-flash/scripts/verify_deployment.py \
 | `<think:opensource>` 思维链与算术 | 通过（`37×43 = 1591`，557 ms） |
 | `HyArgumentTags` 工具调用 | 通过（`get_weather`，339 ms） |
 | `RowNewline` 高清识图 | `64×64` 79 ms / `1024×1024` 364 ms，全通过 |
-| `C=1` Decode (`b=1, w=3`) | **`11.68 ms/轮` · `165.7 t/s` 硬件 / `160.3 t/s` E2E** |
-| `C=2` Decode (`b=2, w=3`) | **`14.03 ms/轮` · `273.6 t/s` 硬件 / `257.1 t/s` E2E** |
-| `C=4` Decode (`b=4, w=3`) | **`17.73 ms/轮` · `444.3 t/s` 硬件 / `403.2 t/s` E2E** |
-| `108.8K` NIAH | **`9,833.8 t/s` Prefill（TTFT 11.07s）/ `179.2 t/s` Decode / 命中** |
-| `217.6K` NIAH | **`9,533.8 t/s` Prefill（TTFT 22.82s）/ `191.6 t/s` Decode / 命中** |
-| `413.4K` NIAH | **`8,978.5 t/s` Prefill（TTFT 46.04s）/ `185.2 t/s` Decode / 命中** |
-| **`544,439 / 556,032`（97.9% 满 KV）极限压测** | **`8,811.2 t/s` Prefill（TTFT 61.79s）/ `160.4 t/s` Decode / 100% NIAH / 零 OOM** |
+| `1 并发 Decode` | **165 tokens/s** |
+| `2 并发 Decode（总吞吐）` | **273 tokens/s** |
+| `4 并发 Decode（总吞吐）` | **444 tokens/s** |
+| `108.8K` NIAH | **9,834 tokens/s Prefill（TTFT 11.07s）/ 179 tokens/s Decode / 命中** |
+| `217.6K` NIAH | **9,534 tokens/s Prefill（TTFT 22.82s）/ 192 tokens/s Decode / 命中** |
+| `413.4K` NIAH | **8,979 tokens/s Prefill（TTFT 46.04s）/ 185 tokens/s Decode / 命中** |
+| **`544,439 / 556,032`（97.9% 满 KV）极限压测** | **8,811 tokens/s Prefill（TTFT 61.79s）/ 160 tokens/s Decode / 100% NIAH / 零 OOM** |

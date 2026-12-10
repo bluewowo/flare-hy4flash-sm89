@@ -96,10 +96,10 @@ python sm89-hy4-flash/scripts/verify_deployment.py \
 | `<think:opensource>` 思维链与算术 | 通过（`37×43 = 1591`，默认开启深度思考；传 `chat_template_kwargs.reasoning_effort="no_think"` 可关闭） |
 | `HyArgumentTags` 工具调用 | 通过（原生解析 `<tool_calls:opensource>` / `<arg_key:opensource>`） |
 | `RowNewline` 高清识图 | `64×64` 74 ms / `1024×1024` 383 ms，全通过 |
-| `C=1` Decode (`b=1, w=3`) | **`13.77–13.90 ms/轮` · `138.3 t/s` 硬件 / `134.4 t/s` E2E** |
-| `C=2` Decode (`b=2, w=3`) | **`16.15–16.45 ms/轮` · `229.9 t/s` 硬件 / `216.5 t/s` E2E** |
-| `C=4` Decode (`b=4, w=3`) | **`20.46 ms/轮` · `381.9 t/s` 硬件 / `354.0 t/s` E2E** |
-| `100.8K` / `280K` / `315.1K` Prefill | **`7,968.8 t/s`** / **`7,688.5 t/s`** / **`7,615.6 t/s`**（100% NIAH 命中） |
-| **`380,246 / 383,488`（99.2% 满 KV）极限压测** | **`7,481.3 t/s` Prefill / `124.0 t/s` Decode / 100% NIAH / 零 OOM** |
+| `1 并发 Decode` | **138 tokens/s** |
+| `2 并发 Decode（总吞吐）` | **230 tokens/s** |
+| `4 并发 Decode（总吞吐）` | **382 tokens/s** |
+| `100K / 280K / 315K Prefill` | **7,969 / 7,689 / 7,616 tokens/s**（100% NIAH 命中） |
+| **`380,246 / 383,488`（99.2% 满 KV）极限压测** | **7,481 tokens/s Prefill / 124 tokens/s Decode / 100% NIAH / 零 OOM** |
 
 > **关于思考挡位提示**：Hy4-Flash 原生模板仅识别 `"high"`（默认）和 `"no_think"` 两个 `reasoning_effort` 值，切勿传入 `low` / `medium` / `max`（会触发模板校验报错）。
