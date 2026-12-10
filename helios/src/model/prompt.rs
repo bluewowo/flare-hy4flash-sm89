@@ -61,6 +61,10 @@ pub fn prepare_image_inputs(
                 .ok_or("class-token image layout requires a prepared feature token")?.feature_token,
             processor, rendered, &images,
         )?,
+        Some(ImageLayoutKind::RowNewline) => crate::frontend::images::layouts::row_newline::prepare_input(
+            config.contract.frontend.image_tokens.as_ref(),
+            processor, rendered, &images,
+        )?,
         Some(ImageLayoutKind::Qwen) => crate::frontend::images::layouts::qwen::prepare_input(
             frontend, processor, rendered, &images,
         )?,

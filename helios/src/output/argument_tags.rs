@@ -20,6 +20,159 @@ use crate::output::tagged::{OutputConfig, TaggedOutput};
 pub(crate) const ARGUMENT_MARKERS: [&str; 4] =
     ["<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"];
 
+pub(crate) const HY_ARGUMENT_MARKERS: [&str; 4] = [
+    "<arg_key:opensource>",
+    "</arg_key:opensource>",
+    "<arg_value:opensource>",
+    "</arg_value:opensource>",
+];
+const HY_CALL_OPEN: &str = "<tool_call:opensource>";
+const HY_CALL_CLOSE: &str = "</tool_call:opensource>";
+
+fn parse_tagged_argument_body(
+    body: &str,
+    tools: &[Value],
+    key_open: &str,
+    key_close: &str,
+    val_open: &str,
+    val_close: &str,
+    label: &str,
+    eos: bool,
+) -> Result<Candidate> {
+    let body = body.trim();
+    let split = body.find(key_open).unwrap_or(body.len());
+    let name = body[..split].trim();
+    if name.is_empty() {
+        return Err("tool function name is empty".into());
+    }
+    if eos && name.chars().any(|c| c == '<' || c == '>' || c.is_whitespace()) {
+        return Err(format!("incomplete {label} tool call").into());
+    }
+    let mut rest = &body[split..];
+    let function = tools
+        .iter()
+        .filter_map(|tool| tool.get("function"))
+        .find(|function| function.get("name").and_then(Value::as_str) == Some(name));
+    let strict = function.is_some_and(|f| f["strict"].as_bool() == Some(true));
+    if eos && strict {
+        return Err(format!("incomplete strict {label} tool call").into());
+    }
+    if eos && rest.trim().is_empty() {
+        return Err(format!("incomplete {label} tool call").into());
+    }
+    let parameters = function.and_then(|function| function.get("parameters"));
+    let properties = parameters
+        .and_then(|parameters| parameters.get("properties"))
+        .and_then(Value::as_object);
+    let additional_properties = parameters
+        .and_then(|parameters| parameters.get("additionalProperties"))
+        .filter(|v| v.is_object() || v.as_bool() == Some(true));
+    let mut arguments = RawArguments::new();
+    while !rest.trim().is_empty() {
+        let key = rest
+            .trim_start()
+            .strip_prefix(key_open)
+            .ok_or_else(|| format!("{label} tool call requires an argument key"))?;
+        let (key, tail) = key
+            .split_once(key_close)
+            .ok_or_else(|| format!("unterminated {label} argument key"))?;
+        if key.is_empty() || arguments.contains_key(key) {
+            return Err(format!("{label} argument names must be nonempty and unique").into());
+        }
+        let value = tail
+            .trim_start()
+            .strip_prefix(val_open)
+            .ok_or_else(|| format!("{label} argument requires a value tag"))?;
+        let schema = properties
+            .and_then(|p| p.get(key))
+            .or(additional_properties);
+        let Ok(container) =
+            super::tagged::container_parameter(value, schema.filter(|_| strict))
+        else {
+            return Ok(Candidate::InJsonString);
+        };
+        if let Some((parsed, remaining)) = container
+            && let Some(next) = remaining.strip_prefix(val_close)
+        {
+            arguments.insert(key.to_owned(), parsed);
+            rest = next;
+            continue;
+        }
+        let Some((value, tail)) = value.split_once(val_close) else {
+            return Ok(Candidate::IncompleteValue);
+        };
+        if let Some(raw_json) = strict_nonstring_raw(value, schema.filter(|_| strict)) {
+            arguments.insert(key.to_owned(), raw_json);
+        } else {
+            arguments.insert_value(key.to_owned(), &parameter_value(value, schema)?)?;
+        }
+        rest = tail;
+    }
+    Ok(Candidate::Complete(vec![(
+        name.to_owned(),
+        arguments.to_json_string()?,
+    )]))
+}
+
+pub struct HyArgumentTags;
+impl ToolDialect for HyArgumentTags {
+    const NAME: &'static str = "Hy";
+    const TRIM_NEWLINES: bool = false;
+    const OPEN: &'static str = "<tool_calls:opensource>";
+    const CLOSE: &'static str = "</tool_calls:opensource>";
+    const FUNCTION: Option<(&'static str, &'static str)> = Some((HY_CALL_OPEN, HY_CALL_CLOSE));
+
+    fn parse(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
+        match Self::parse_candidate(body, tools)? {
+            Candidate::Complete(calls) => Ok(calls),
+            Candidate::InJsonString => Err("incomplete JSON argument".into()),
+            Candidate::IncompleteValue => Err("unterminated Hy argument value".into()),
+        }
+    }
+    fn parse_candidate(body: &str, tools: &[Value]) -> Result<Candidate> {
+        let rest = body.trim();
+        if rest.is_empty() {
+            return Ok(Candidate::Complete(Vec::new()));
+        }
+        let inner = rest
+            .strip_prefix(HY_CALL_OPEN)
+            .ok_or("Hy tool call requires a <tool_call:opensource> tag")?
+            .strip_suffix(HY_CALL_CLOSE)
+            .ok_or("unterminated Hy tool call")?;
+        parse_tagged_argument_body(
+            inner,
+            tools,
+            HY_ARGUMENT_MARKERS[0],
+            HY_ARGUMENT_MARKERS[1],
+            HY_ARGUMENT_MARKERS[2],
+            HY_ARGUMENT_MARKERS[3],
+            "Hy",
+            false,
+        )
+    }
+    fn parse_eos(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
+        let rest = body.trim();
+        let inner = rest
+            .strip_prefix(HY_CALL_OPEN)
+            .ok_or("Hy tool call requires a <tool_call:opensource> tag")?
+            .strip_suffix(HY_CALL_CLOSE)
+            .unwrap_or_else(|| rest.strip_prefix(HY_CALL_OPEN).unwrap());
+        match parse_tagged_argument_body(
+            inner,
+            tools,
+            HY_ARGUMENT_MARKERS[0],
+            HY_ARGUMENT_MARKERS[1],
+            HY_ARGUMENT_MARKERS[2],
+            HY_ARGUMENT_MARKERS[3],
+            "Hy",
+            true,
+        )? {
+            Candidate::Complete(calls) => Ok(calls),
+            Candidate::InJsonString | Candidate::IncompleteValue => Err("incomplete Hy tool call".into()),
+        }
+    }
+}
+
 pub struct ArgumentTags;
 impl ArgumentTags {
     fn parse_body(body: &str, tools: &[Value], eos: bool) -> Result<Candidate> {

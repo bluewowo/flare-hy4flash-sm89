@@ -26,6 +26,7 @@ mod patch_merge;
 mod qwen;
 mod radio;
 mod resize;
+mod row_newline;
 mod step;
 
 use std::fmt::Write as _;
@@ -299,6 +300,7 @@ pub enum ImageSettings {
     Radio {},
     Glm {},
     PaddedGrid {},
+    RowNewline(RowNewlineImageSettings),
 }
 
 /// The text that stands for an image in a RADIO prompt.
@@ -325,9 +327,24 @@ impl ImageSettings {
             Self::Radio {} => ImagePreparationKind::Radio,
             Self::Glm {} => ImagePreparationKind::Glm,
             Self::PaddedGrid {} => ImagePreparationKind::PaddedGrid,
+            Self::RowNewline(_) => ImagePreparationKind::RowNewline,
         }
     }
 }
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RowNewlineImageSettings {
+    pub min_pixels: usize,
+    pub max_pixels: usize,
+    pub patch_size: usize,
+    pub merge_size: usize,
+    pub position_side: usize,
+    pub image_token_id: u32,
+    pub newline_token_id: u32,
+    pub video_token_id: u32,
+}
+
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -381,6 +398,7 @@ enum Profile {
     Radio,
     Glm,
     PaddedGrid,
+    RowNewline(row_newline::RowNewlineProcessor),
 }
 
 impl ImageProcessor {
@@ -414,6 +432,7 @@ impl ImageProcessor {
             ImageSettings::Radio {} => Profile::Radio,
             ImageSettings::Glm {} => Profile::Glm,
             ImageSettings::PaddedGrid {} => Profile::PaddedGrid,
+            ImageSettings::RowNewline(settings) => Profile::RowNewline(row_newline::RowNewlineProcessor::load(&settings, limits)?),
             ImageSettings::Mimo(settings) => Profile::MiMo(mimo::load(&settings, limits)?),
             ImageSettings::PatchMerge(settings) => Profile::PatchMerge(patch_merge::Processor::load(settings, limits)?),
             ImageSettings::Qwen(settings) => {
@@ -874,6 +893,13 @@ impl ImageProcessor {
         Ok(image)
     }
 
+    pub(crate) fn row_newline_tokens(&self) -> Option<(u32, u32, u32)> {
+        match &self.profile {
+            Profile::RowNewline(profile) => Some(profile.tokens()),
+            _ => None,
+        }
+    }
+
     pub fn geometry(&self, width: usize, height: usize) -> Result<ImageGeometry> {
         match &self.profile {
             Profile::Qwen(profile) => profile.patches.geometry(width, height),
@@ -886,6 +912,7 @@ impl ImageProcessor {
             Profile::Radio => radio::geometry(self.limits, width, height),
             Profile::Glm => glm::geometry(self.limits, width, height),
             Profile::PaddedGrid => padded_grid::geometry(self.limits, width, height),
+            Profile::RowNewline(profile) => profile.geometry(width, height),
         }
     }
     pub fn resized_rgb(&self, image: &RgbImage) -> Result<(ImageGeometry, Vec<u8>)> {
@@ -900,6 +927,7 @@ impl ImageProcessor {
             Profile::Radio => Err("RADIO resizing produces float32 pixels; use process".into()),
             Profile::Glm => glm::resized_rgb(self.limits, image),
             Profile::PaddedGrid => Err("padded-grid preparation pads with values outside RGB8; use process".into()),
+            Profile::RowNewline(profile) => profile.resized_rgb(image),
         }
     }
     pub fn process(&self, images: &[RgbImage]) -> Result<ProcessedImages> {
@@ -919,6 +947,7 @@ impl ImageProcessor {
             Profile::Radio => radio::process(self.limits, images),
             Profile::Glm => glm::process(self.limits, images),
             Profile::PaddedGrid => padded_grid::process(self.limits, images),
+            Profile::RowNewline(profile) => profile.process(images),
         }
     }
     pub fn expand_prompt(
@@ -939,6 +968,7 @@ impl ImageProcessor {
             Profile::Radio => Err("RADIO image expansion requires its model contract".into()),
             Profile::Glm => Err("GLM image expansion requires its prepared layout".into()),
             Profile::PaddedGrid => Err("padded-grid image expansion requires its prepared layout".into()),
+            Profile::RowNewline(_) => Err("row-newline image expansion requires its prepared layout".into()),
         }
     }
 }

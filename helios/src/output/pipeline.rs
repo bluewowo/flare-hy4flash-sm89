@@ -44,6 +44,7 @@ pub enum OutputPipeline {
     FunctionTags(TaggedOutput<super::chatml::FunctionTags<true>>),
     CompactFunctionTags(TaggedOutput<super::chatml::FunctionTags<false>>),
     ArgumentTags(TaggedOutput<super::argument_tags::ArgumentTags>),
+    HyArgumentTags(TaggedOutput<super::argument_tags::HyArgumentTags>),
     Dsml(super::dsml::DsmlOutput<false>),
     SpacedDsml(super::dsml::DsmlOutput<true>),
     Xtml(super::xtml::XtmlOutput),
@@ -75,6 +76,7 @@ macro_rules! dispatch {
             OutputPipeline::FunctionTags($parser) => $body,
             OutputPipeline::CompactFunctionTags($parser) => $body,
             OutputPipeline::ArgumentTags($parser) => $body,
+            OutputPipeline::HyArgumentTags($parser) => $body,
             OutputPipeline::Dsml($parser) => $body,
             OutputPipeline::SpacedDsml($parser) => $body,
             OutputPipeline::Xtml($parser) => $body,
@@ -106,6 +108,9 @@ impl OutputPipeline {
                 TaggedOutput::new(config.content).with_reasoning(reasoning, &config.control_tokens),
             ),
             Some((ToolParserKind::GlmArgumentTags, _, _)) => Self::ArgumentTags(
+                TaggedOutput::new(config.content).with_reasoning(reasoning, &config.control_tokens),
+            ),
+            Some((ToolParserKind::HyArgumentTags, _, _)) => Self::HyArgumentTags(
                 TaggedOutput::new(config.content).with_reasoning(reasoning, &config.control_tokens),
             ),
             Some((ToolParserKind::Dsml, _, " ")) => {
@@ -147,6 +152,7 @@ impl OutputPipeline {
                 ToolParserKind::Dsml
                 | ToolParserKind::QwenCoder
                 | ToolParserKind::GlmArgumentTags
+                | ToolParserKind::HyArgumentTags
                 | ToolParserKind::MiniMaxXml
                 | ToolParserKind::GemmaCall
                 | ToolParserKind::TaggedJson,
@@ -166,7 +172,8 @@ impl OutputPipeline {
             | ToolParserKind::Dsml
             | ToolParserKind::MiniMaxXml
             | ToolParserKind::GemmaCall
-            | ToolParserKind::TaggedJson => &[],
+            | ToolParserKind::TaggedJson
+            | ToolParserKind::HyArgumentTags => &[],
         }
     }
 
@@ -193,6 +200,11 @@ impl OutputPipeline {
                 ToolParserKind::GlmArgumentTags => [
                     dialect::<super::argument_tags::ArgumentTags>(),
                     super::argument_tags::ARGUMENT_MARKERS.to_vec(),
+                ]
+                .concat(),
+                ToolParserKind::HyArgumentTags => [
+                    dialect::<super::argument_tags::HyArgumentTags>(),
+                    super::argument_tags::HY_ARGUMENT_MARKERS.to_vec(),
                 ]
                 .concat(),
                 ToolParserKind::MiniMaxXml => dialect::<super::minimax_xml::MiniMaxXml>(),
@@ -232,6 +244,11 @@ impl OutputPipeline {
             }
             Some((ToolParserKind::GlmArgumentTags, _, _)) => {
                 TaggedOutput::<super::argument_tags::ArgumentTags>::grammar_envelope(
+                    &config.content,
+                )
+            }
+            Some((ToolParserKind::HyArgumentTags, _, _)) => {
+                TaggedOutput::<super::argument_tags::HyArgumentTags>::grammar_envelope(
                     &config.content,
                 )
             }

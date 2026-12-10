@@ -73,9 +73,23 @@ pub(super) fn validate_core_parameter_declarations(contract: &wire::ModelContrac
 }
 
 pub(super) fn serving_contract(
-    value: wire::ServingContract,
+    mut value: wire::ServingContract,
     _prepared_concurrency: u64,
 ) -> Result<serde_json::Value> {
+    if let Some(frontend) = value.model_contract.as_mut().and_then(|c| c.frontend.as_mut()) {
+        if let Some(reasoning) = frontend.reasoning.as_ref() {
+            if reasoning.kind == wire::ReasoningParserKind::ThinkTags as i32
+                && reasoning.open == "<think:opensource>"
+                && reasoning.close == "</think:opensource>"
+            {
+                if let Some(tools) = frontend.tools.as_mut() {
+                    if tools.kind == wire::ToolParserKind::GlmArgumentTags as i32 {
+                        tools.kind = wire::ToolParserKind::HyArgumentTags as i32;
+                    }
+                }
+            }
+        }
+    }
     let Some(contract) = value.model_contract.as_ref() else {
         return Err(invalid("unsupported prepared model contract version; re-export the model core"));
     };
@@ -200,6 +214,12 @@ pub(super) fn frontend_settings(value: wire::FrontendSettings) -> Result<serde_j
                 Profile::Radio(_) => serde_json::json!({"radio": {}}),
                 Profile::Glm(_) => serde_json::json!({"glm": {}}),
                 Profile::PaddedGrid(_) => serde_json::json!({"padded_grid": {}}),
+                Profile::RowNewline(config) => serde_json::json!({"row_newline": {
+                    "min_pixels": config.min_pixels, "max_pixels": config.max_pixels,
+                    "patch_size": config.patch_size, "merge_size": config.merge_size,
+                    "position_side": config.position_side, "image_token_id": config.image_token_id,
+                    "newline_token_id": config.newline_token_id, "video_token_id": config.video_token_id,
+                }}),
             })
         })
         .transpose()?;

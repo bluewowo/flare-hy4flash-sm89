@@ -10,6 +10,7 @@ pub(crate) mod glm;
 pub(crate) mod moonvit;
 pub(crate) mod qwen;
 pub(crate) mod radio;
+pub(crate) mod row_newline;
 pub(crate) mod step;
 pub(crate) mod bracketed;
 pub(crate) mod class_token;

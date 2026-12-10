@@ -160,7 +160,12 @@ pub(super) fn table_row_bytes(encoding: i32, embedding_width: u32) -> Result<(u6
             .map_err(|_| invalid("unknown n-gram encoding"))?
     };
     match resolved {
-        wire::engram_table::Encoding::Fp8E4m3E8m0 => Ok((256, Some(8))),
+        wire::engram_table::Encoding::Fp8E4m3E8m0
+            if embedding_width == 0 || (embedding_width > 0 && embedding_width % 32 == 0) =>
+        {
+            let w = if embedding_width == 0 { 256 } else { embedding_width };
+            Ok((u64::from(w), Some(u64::from(w / 32))))
+        }
         wire::engram_table::Encoding::Nvfp4E4m3Global
             if embedding_width > 0 && embedding_width % 16 == 0 =>
         {
@@ -210,7 +215,12 @@ pub(super) fn decode<F: super::payload::Files>(
         let encoding = wire::engram_table::Encoding::try_from(table.encoding)
             .map_err(|_| invalid("unknown n-gram encoding"))?;
         let (width, block, row_bytes, scale_bytes) = match encoding {
-            wire::engram_table::Encoding::Fp8E4m3E8m0 => (256, 32, 256usize, Some(8usize)),
+            wire::engram_table::Encoding::Fp8E4m3E8m0
+                if table.embedding_width > 0 && table.embedding_width % 32 == 0 =>
+            {
+                let width = table.embedding_width;
+                (width, 32, width as usize, Some((width / 32) as usize))
+            }
             wire::engram_table::Encoding::Nvfp4E4m3Global
                 if table.global_scale.is_finite()
                     && table.global_scale > 0.0
@@ -243,7 +253,13 @@ pub(super) fn decode<F: super::payload::Files>(
         let method = wire::engram_hash::Method::try_from(geometry.method)
             .map_err(|_| invalid("unsupported n-gram hash method or request source"))?;
         let (order, heads) = match method {
-            wire::engram_hash::Method::XorModulo if !value.token_map.is_empty() => (Some(4usize), 24usize),
+            wire::engram_hash::Method::XorModulo
+                if !value.token_map.is_empty()
+                    && matches!(geometry.multipliers.len(), 2 | 3 | 4) =>
+            {
+                let order = geometry.multipliers.len();
+                (Some(order), (order - 1) * 8)
+            }
             wire::engram_hash::Method::EosXorModulo if gpu && value.token_map.is_empty() => {
                 (Some(3usize), 16usize)
             }

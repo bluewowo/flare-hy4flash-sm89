@@ -197,7 +197,7 @@ impl PreparedImageInput {
             Profile::Qwen(profile) => profile.patches.pixel_width(),
             Profile::MiMo(profile) => profile.pixel_width(),
             Profile::PatchMerge(profile) => profile.patches.pixel_width(),
-            Profile::Radio => 768,
+            Profile::Radio | Profile::RowNewline(_) => 768,
             Profile::Glm => 1176,
             Profile::PaddedGrid => super::padded_grid::FEATURES,
             Profile::DeepSeek4
@@ -208,7 +208,7 @@ impl PreparedImageInput {
         let patches = self.geometry.patches;
         let interpolation = matches!(
             self.processor.profile,
-            Profile::Qwen(_) | Profile::Moonvit | Profile::Step | Profile::Radio | Profile::PaddedGrid
+            Profile::Qwen(_) | Profile::Moonvit | Profile::Step | Profile::Radio | Profile::PaddedGrid | Profile::RowNewline(_)
         );
         let sequences = if matches!(self.processor.profile, Profile::Step) {
             let local = self.geometry.grid_thw[1] * self.geometry.grid_thw[2];

@@ -610,6 +610,10 @@ pub(super) fn vision_json(
                 "min_pixels": c.min_pixels, "max_pixels": c.max_pixels}),
             Profile::Glm(_) => json!({"profile": "glm"}),
             Profile::PaddedGrid(_) => json!({"profile": "padded_grid"}),
+            Profile::RowNewline(c) => json!({"profile": "row_newline", "min_pixels": c.min_pixels,
+                "max_pixels": c.max_pixels, "patch_size": c.patch_size, "merge_size": c.merge_size,
+                "position_side": c.position_side, "image_token_id": c.image_token_id,
+                "newline_token_id": c.newline_token_id, "video_token_id": c.video_token_id}),
         }
     });
     json!({
