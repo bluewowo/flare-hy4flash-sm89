@@ -1,0 +1,10 @@
+# Example Ignition / Flare configuration for Hy4-Flash on SM89 (RTX 4090 48G)
+# Copy this file to your working directory and replace /path/to/flare-work with your real workspace path.
+
+[cache]
+cores = "/path/to/flare-work/cores"
+kernels = "/path/to/flare-work/kernel-cache"
+huggingface = "/path/to/flare-work/hf-cache"
+
+[export]
+publisher_key = "/path/to/flare-work/development-publisher.json"

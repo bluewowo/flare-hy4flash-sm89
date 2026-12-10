@@ -1,80 +1,151 @@
-<p align="center">
-  <img src="docs/images/hyperflare.png" alt="Flare — ASCII wordmark above a supermassive solar flare" width="912">
-</p>
+# flare-hy4flash-sm89
 
-> **Coding agents:** skip this README and read [AGENTS.md](AGENTS.md) directly.
+**在消费级 RTX 4090 48G（Ada Lovelace / SM89）上基于官方 [NVIDIA/hyperflare-inference (`v0.7.3`)](https://github.com/NVIDIA/hyperflare-inference) 全栈部署与深度调优腾讯混元 [Hy4-Flash](https://huggingface.co/tencent/Hy4-flash)（支持完整 `16384` patch / `2048×2048` 高清识图、`<think:opensource>` 深度思考、`HyArgumentTags` 工具调用、60.9 GiB 主机内存 Engram 表与 `DFly2` 投机解码）。**
 
-Hyperflare is a local inference server for NVIDIA SM103/SM120/SM121 GPUs, built for
-long conversations, coding agents, and repeated tool use. Its goal is to make
-the memory, bandwidth, and compute in workstations and compact systems such
-as DGX Spark go further, while keeping generation responsive.
+> **English Summary**: Full-stack SM89 (RTX 4090 48G) fork of `NVIDIA/hyperflare-inference v0.7.3` for **Tencent Hy4-Flash**, providing reproducible zero-to-production pipelines, custom SM89 Triton kernels (`dense_mla_sm89`, `dsa_indexer`, `sm89_fp8_moe`), bit-exact sharded embeddings, and offline converters for both **Part 1: 2× RTX 4090 48G (TP2 MXFP4)** and **Part 2: 4× RTX 4090 48G (TP4 FP8)**.  
+> Original upstream README is preserved at [README.upstream.md](README.upstream.md).
 
-This is a research prototype, and is made available via open-source to enable
-technical collaboration and collect early feedback.
+---
 
-**Run a prepared model:** follow the [serving quickstart](QUICKSTART.md) for a
-single machine or a cluster managed through Orbit. Serving requires no Python
-or Ignition.
+## 核心特性与两套完整方案
 
-The design rests on a few principles:
+本仓库直接基于官方 **`NVIDIA/hyperflare-inference v0.7.3`**（含 PR #894 原生 SM89 规划器、PR #849 自动 ELF64 CUDA Stack 裁剪、PR #851 Prefill 尾块串联、PR #726 零拷贝快启）构建，补齐了 4 项 Hy4-Flash 运行时兼容（96 维 Engram、`RowNewline` 视觉、`HyArgumentTags` 工具解析、Jinja `.format()`），并随附完整的 SM89 自研 Triton 算子、离线权重转换器与一键导出/部署脚本，分为两个独立方案：
 
-- **Embrace the standard PyTorch ecosystem at build time; serve from Rust.**
-  Ignition uses PyTorch, Transformers, and FlashInfer/b12x to load models,
-  tune kernels, compile forwards, and capture CUDA graphs into a runtime core.
-  Helios, the Rust runtime, serves that core without Python. Compilation and
-  graph capture finish before serving.
+- **Part 1 — 双卡 2× RTX 4090 48G（TP2 MXFP4 高精度混合量化）**：[完整复现教程 → `sm89-hy4-flash/docs/PART1_TP2_MXFP4.md`](sm89-hy4-flash/docs/PART1_TP2_MXFP4.md)
+  - 41 层 MoE 路由专家转为 OCP **MXFP4**（`E2M1 + UE8M0 K/32`，`cos ≈ 0.9937`，16/16 专家零跳过全算）；Attention / 共享专家 / DFly2 / Engram 保持 MXFP8/BF16；
+  - 仅需 **2 张 RTX 4090 48G + ≥192 GiB 主机 RAM**，支持完整 `16384` 高清识图、~**383K–405K** 纯显存 KV + 64 GiB 内存前缀缓存、**4 并发 381.9 tok/s 硬件解码**。
+- **Part 2 — 四卡 4× RTX 4090 48G（TP4 原生 FP8 / MXFP8 路线）**：[完整复现教程 → `sm89-hy4-flash/docs/PART2_TP4_FP8.md`](sm89-hy4-flash/docs/PART2_TP4_FP8.md)
+  - 彻底放弃 4-bit 量化，全部 41 层 512 专家保留 **MXFP8**（`E4M3 + UE8M0 K/32`，`cos = 0.99961–0.99970`），通过自研 Roofline 分治 **W8A16 BF16-TC Triton MoE**（`sm89_fp8_moe.py`）在无 SM120 块缩放指令的 4090 上跑出满血性能；
+  - 需要 **4 张同 PCIe Switch 的 RTX 4090 48G + ≥192 GiB 主机 RAM**，**4 并发突破 403.2 tok/s E2E / 444.3 tok/s 硬件解码**，Prefill 逼近 **10,000 tok/s**，提供 **`556K`（`chunk=8192` 极速档）** 与 **`~650K`（`chunk=4096` 超长上下文档）** 双档可选。
+- **底层原理与 SM89 移植调优手册**：[深度技术文档 → `sm89-hy4-flash/docs/SM89_ARCHITECTURE_AND_TUNING.md`](sm89-hy4-flash/docs/SM89_ARCHITECTURE_AND_TUNING.md)
 
-- **Build on the model ecosystem.** Reuse canonical model implementations
-  wherever their dataflow fits, and specialize the parts that need different
-  layouts or execution. Model development keeps the tools and libraries that
-  make the Python ecosystem productive.
+---
 
-- **Make memory and state explicit.** Plan buffers and execution capacities
-  ahead of time. Treat conversation state—including recurrent state alongside
-  KV caches—as a whole, so reuse, branching, and resuming preserve it correctly.
+## 实测性能总览（RTX 4090 48G × 2 / × 4，Flare `v0.7.3`）
 
-- **Keep the runtime small and shared.** Model recipes own model computation;
-  the runtime owns scheduling, cache storage, and request handling. Core
-  Ignition in this repository provides the recipe-free preparation library and
-  CLI runner; official model recipes and reusable b12x model components live in
-  [local-inference-lab/hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes).
-  A focused hardware and kernel stack keeps those boundaries manageable.
+所有成绩均在完整保留 **`16384` patch（`2048×2048` px）高清识图**、**60.9 GiB 主机 RAM Engram**、**固定 `width=3` MTP 投机解码**、**16/16 路由专家零跳过** 条件下实测获得：
 
-[vLLM](https://docs.vllm.ai/en/latest/) covers a much broader range of models,
-hardware, and deployment patterns. Hyperflare trades that breadth for a focused
-serving contract around selected models and local workloads. Hyperflare is not, and
-will never be, a replacement for production inference engines like vLLM.
+| 指标 | **Part 1: 2× RTX 4090 48G (TP2 MXFP4)** | **Part 2: 4× RTX 4090 48G (TP4 FP8, `chunk=8192`)** | **Part 2: 4× RTX 4090 48G (TP4 FP8, `chunk=4096`)** |
+|---|---:|---:|---:|
+| **路由专家精度** | OCP MXFP4 (`cos ≈ 0.9937`) | MXFP8 E4M3 (`cos ≈ 0.99965`) | MXFP8 E4M3 (`cos ≈ 0.99965`) |
+| **Flare `v0.7.3` 自动栈裁剪** | `1024 B → 96 B` | `1024 B → 64 B` | `1024 B → 64 B` |
+| **GPU KV 池（满显存 `pure`）** | **~405,000 tokens**（留 620M 仍达 `383,488`） | **`556,032 tokens`** (+56 GiB RAM) | **~648,000+ tokens** (+56 GiB RAM) |
+| **1 并发 Decode (`b=1, w=3`)** | `13.77 ms/轮` · `138.3` 硬件 / `134.4` E2E | **`11.68 ms/轮` · `165.7` 硬件 / `160.3` E2E** | `11.68 ms/轮` · `165.7` 硬件 / `160.3` E2E |
+| **2 并发 Decode (`b=2, w=3`)** | `16.15 ms/轮` · `229.9` 硬件 / `216.5` E2E | **`14.03 ms/轮` · `273.6` 硬件 / `257.1` E2E** | `14.03 ms/轮` · `273.6` 硬件 / `257.1` E2E |
+| **4 并发 Decode (`b=4, w=3`)** | `20.46 ms/轮` · **`381.9` 硬件 / `354.0` E2E** | **`17.73 ms/轮` · `444.3` 硬件 / `403.2` E2E** | **`17.73 ms/轮` · `444.3` 硬件 / `403.2` E2E** |
+| **100K / 200K Prefill** | `7,969 t/s` (101K) / `7,689 t/s` (280K) | **`9,834 t/s` (109K) / `9,534 t/s` (218K)** | ~9,200–9,400 t/s |
+| **极限拉满 NIAH 实测** | `380,246` (99.2%): `7,481 / 124 t/s`, 100% 命中 | **`544,439` (97.9%): `8,811 / 160 t/s`, 100% 命中** | — |
+| **思维链 / 工具调用 / `1024×1024` 识图** | 全通过（识图 383 ms） | **全通过（识图 364 ms）** | 全通过 |
 
-Think of Hyperflare as a specialized option when its hardware and model coverage
-fit your machine.
+---
 
-To prepare a core from a checkpoint, follow [model preparation](docs/model-preparation.md)
-and the official model recipes in
-[local-inference-lab/hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes).
-For native Windows development and serving prebuilt model cores, follow
-[Windows serving](docs/windows.md#build-and-test-on-windows).
-See the [CLI guide](docs/cli-design.md) for configuration, the
-[core principles](docs/core-principles.md) for the architectural boundary, and
-[runtime core design](docs/runtime-core-design.md) and
-[GPU prefix cache](docs/gpu-prefix-cache.md) for runtime architecture.
+## 仓库目录结构
 
-## Licensing and contributions
+```text
+flare-hy4flash-sm89/
+├── helios/                                       # 官方 Flare v0.7.3 + 4 项 Hy4-Flash Rust 运行时补丁
+├── flare-cli/                                    # Flare CLI 入口（编译产出生效的 `flare` 二进制）
+└── sm89-hy4-flash/
+    ├── config/ignition.example.toml              # 通用 Ignition/Flare 路径配置模板
+    ├── patches/
+    │   ├── ignition-exporter-3627402-ad102.patch # 导出器（ignition/heliopause）AD102 (0x2684) 补丁
+    │   ├── flashinfer-sm89-hy4.patch             # 1.81x 融合 dsa_indexer + SM89 MXFP8 反重排补丁
+    │   └── hyperflare-recipes-sm89-hy4.patch     # Hy4-Flash 配方 + 分片词表 + 48G 调优钩子 + engram.handle
+    ├── kernels/
+    │   ├── dense_mla_sm89.py                     # 4.56x Split-K SWA MLA Triton 内核 (cos >= 0.999997)
+    │   └── sm89_fp8_moe.py                       # 11.63x Roofline W8A16 BF16-TC Triton MoE (cos = 0.999997)
+    ├── converters/
+    │   ├── convert_hy4_to_mxfp4.py               # Part 1 离线 GPU 转换器（官方 FP8 -> SM89 MXFP4 + FP8 Engram）
+    │   └── convert_hy4_to_mxfp8.py               # Part 2 离线 GPU 转换器（官方 FP8 -> SM89 MXFP8 + FP8 Engram）
+    ├── scripts/
+    │   ├── setup_env.sh                          # 一键编译 flare v0.7.3 并搭建/打补丁导出环境
+    │   ├── export_tp2_mxfp4.sh                   # Part 1 (2×4090) 导出脚本
+    │   ├── serve_tp2_mxfp4.sh                    # Part 1 (2×4090) 服务启动脚本
+    │   ├── export_tp4_fp8.sh                     # Part 2 (4×4090) 导出脚本
+    │   ├── serve_tp4_fp8.sh                      # Part 2 (4×4090) 服务启动脚本
+    │   └── verify_deployment.py                  # 全功能 + 1/2/4 并发 + 长文 NIAH 自动化验收脚本
+    └── docs/
+        ├── PART1_TP2_MXFP4.md                    # Part 1: 2× RTX 4090 48G (TP2 MXFP4) 从零复现指南
+        ├── PART2_TP4_FP8.md                      # Part 2: 4× RTX 4090 48G (TP4 FP8) 从零复现指南
+        └── SM89_ARCHITECTURE_AND_TUNING.md       # SM89 算子设计、调优方法论与高频排错总表
+```
 
-Hyperflare's project code is licensed under [Apache 2.0](LICENSE). Contributions
-require the sign-off described in [CONTRIBUTING.md](CONTRIBUTING.md).
-Third-party attributions are listed in [NOTICE](NOTICE); upstream terms remain
-applicable to third-party code and assets.
+---
 
-The PyTorch-derived image resizing implementation in `helios/` retains the
-[PyTorch BSD-style license](helios/licenses/PyTorch.txt), also distributed with
-[Heliopause](heliopause/licenses/PyTorch.txt). The DeepSeek recipe assets in
-[local-inference-lab/hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes)
-retain their MIT license. The
-`heliopause/LICENSE` and `heliopause/NOTICE` symlinks refer to the root files for
-Python package distribution.
+## 快速开始（4 步从零复现）
 
-Upstream chat templates are fetched with the model checkpoints and annotated
-locally using bundled insertion patches. Gemma uses pinned Google sources.
-The custom Kimi segmented renderer is included as project code. Downloaded
-model assets and exported model cores retain their upstream terms; see
-[frontend preparation](docs/model-development.md#sampling-and-frontend-metadata).
+### 0. 硬件与系统前提
+- **GPU**：2× RTX 4090 48G（Part 1）或 4× 同 PCIe Switch RTX 4090 48G（Part 2），**须开启 P2P**（消费卡建议使用支持 P2P 的开源驱动模块）。
+- **主机内存**：建议 **≥ 192 GiB RAM**（60.9 GiB 常驻 Engram 表 + 56–64 GiB 主机前缀缓存 + 导出缓冲）。
+- **磁盘空间**：原始官方 FP8 权重 ~287 GB；转换后检查点 ~143 GB（MXFP4）或 ~210 GB（MXFP8）；导出后的核心 ~90 GB（TP2）或 ~170 GB（TP4）。
+- **基础软件**：Linux x86_64、CUDA Toolkit 12.8+ / 13.x、Rust 1.94+、`cmake`、`nasm`、`protoc`、`liburing-dev`、`pkg-config`、Python 3.12 + PyTorch（cu128/cu132）+ `triton` + `maturin` + `safetensors` + `pillow` + `tokenizers` + `protobuf`。
+
+### 1. 克隆本仓库并一键搭建环境
+```bash
+git clone https://github.com/bluewowo/flare-hy4flash-sm89.git
+cd flare-hy4flash-sm89
+
+# 激活你的 Python 3.12 + PyTorch CUDA 环境后执行：
+export WORK_DIR=/data/flare-hy4-work
+bash sm89-hy4-flash/scripts/setup_env.sh
+```
+
+### 2. 下载官方 `tencent/Hy4-flash` 并转换权重
+- **走 Part 1（2 卡 TP2 MXFP4）**：
+  ```bash
+  python sm89-hy4-flash/converters/convert_hy4_to_mxfp4.py \
+    --src /data/models/Hy4-flash \
+    --dst /data/models/Hy4-flash-SM89-MXFP4
+  ```
+- **走 Part 2（4 卡 TP4 FP8）**：
+  ```bash
+  python sm89-hy4-flash/converters/convert_hy4_to_mxfp8.py \
+    --src /data/models/Hy4-flash \
+    --dst /data/models/Hy4-flash-SM89-FP8
+  # 若已经转过 MXFP4，可加 --reuse-from /data/models/Hy4-flash-SM89-MXFP4 硬链接复用稠密层与 60.9G Engram
+  ```
+
+### 3. 导出原生 CUDA Graph 核心并拉起 Flare `v0.7.3` 服务
+- **Part 1（2× RTX 4090 48G TP2 MXFP4）**：
+  ```bash
+  export WORK_DIR=/data/flare-hy4-work
+  export CKPT=/data/models/Hy4-flash-SM89-MXFP4
+  export CUDA_VISIBLE_DEVICES=0,1   # 用 nvidia-smi topo -m 优先选 PIX 同 Switch 卡对
+  bash sm89-hy4-flash/scripts/export_tp2_mxfp4.sh
+
+  # 启动服务（默认监听 0.0.0.0:8075，OpenAI 兼容接口）
+  bash sm89-hy4-flash/scripts/serve_tp2_mxfp4.sh \
+    "$WORK_DIR/cores/models/Hy4-flash-SM89-MXFP4/<exported-core-dir>/model.safetensors"
+  ```
+- **Part 2（4× RTX 4090 48G TP4 FP8）**：
+  ```bash
+  export WORK_DIR=/data/flare-hy4-work
+  export CKPT=/data/models/Hy4-flash-SM89-FP8
+  export CUDA_VISIBLE_DEVICES=0,1,2,3   # 务必选择同 PCIe Switch 的 4 张卡
+  # 可选：PREFILL_CHUNK=8192（默认，556K KV / 9,834 t/s）或 PREFILL_CHUNK=4096（~650K KV）
+  bash sm89-hy4-flash/scripts/export_tp4_fp8.sh
+
+  bash sm89-hy4-flash/scripts/serve_tp4_fp8.sh \
+    "$WORK_DIR/cores/models/Hy4-flash-SM89-FP8/<exported-core-dir>/model.safetensors"
+  ```
+
+### 4. 一键功能与性能验收
+```bash
+python sm89-hy4-flash/scripts/verify_deployment.py \
+  --base-url http://127.0.0.1:8075 \
+  --niah 100,200
+```
+
+---
+
+## 致谢与上游项目
+
+本项目建立在以下优秀开源社区成果之上，特此致谢：
+- [NVIDIA/hyperflare-inference](https://github.com/NVIDIA/hyperflare-inference)（官方 Flare 推理框架与 `v0.7.3` SM89 底座 / PR #849 ELF64 栈裁剪）
+- [hughmadden/flashinfer](https://github.com/hughmadden/flashinfer) & [hughmadden/hyperflare-recipes](https://github.com/hughmadden/hyperflare-recipes)（SM89 `b12x` 算子底座与社区配方）
+- [timothysu/hyperflare-inference](https://github.com/timothysu/hyperflare-inference)（Hy4-Flash `RowNewline` 视觉、`HyArgumentTags` 与 Engram 96 维支持参考）
+- [Tencent-Hunyuan / Hy4-flash](https://huggingface.co/tencent/Hy4-flash)（腾讯混元 Hy4-Flash 模型权重与架构）
+
+## License
+
+遵循上游 [Apache-2.0 License](LICENSE)。

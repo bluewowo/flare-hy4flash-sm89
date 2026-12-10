@@ -1,0 +1,79 @@
+diff --git a/helios/src/core/naming.rs b/helios/src/core/naming.rs
+index 7e15d81..b5c5cf8 100644
+--- a/helios/src/core/naming.rs
++++ b/helios/src/core/naming.rs
+@@ -12,11 +12,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
+ 
+ /// Platforms a core may be named for. These are the NVIDIA device
+ /// identifiers Flare uses for revisions, not SM architecture names.
+-pub const PLATFORMS: [&str; 19] = [
+-    "ga100", "ga102", "ga103", "ga104", "ga106", "ga107", "ga10b", "gb10", "gb100", "gb102",
++pub const PLATFORMS: [&str; 20] = [
++    "ad102", "ga100", "ga102", "ga103", "ga104", "ga106", "ga107", "ga10b", "gb10", "gb100", "gb102",
+     "gb10b", "gb112", "gb120", "gb202", "gb203", "gb205", "gb206", "gb207", "gb300",
+ ];
+ 
++/// AD102 device identifier used by the RTX 4090 (SM89) export target.
++/// Keep this list limited to IDs verified on the local Ada deployment.
++pub const AD102_DEVICES: [u32; 1] = [0x2684];
++
+ /// GA100 device identifiers for the SM80 platform: A100, A800, A30, AX800, and CMP 170HX.
+ pub const GA100_DEVICES: [u32; 28] = [
+     0x2080, 0x2081, 0x2082, 0x20b0, 0x20b1, 0x20b2, 0x20b3, 0x20b4, 0x20b5, 0x20b6, 0x20b7,
+@@ -114,6 +118,7 @@ pub const GB300_DEVICES: [u32; 9] = [
+ ];
+ 
+ const PCI_PLATFORMS: &[(&str, &[u32])] = &[
++    ("ad102", &AD102_DEVICES),
+     ("ga100", &GA100_DEVICES),
+     ("ga102", &GA102_DEVICES),
+     ("ga103", &GA103_DEVICES),
+@@ -383,7 +388,8 @@ mod tests {
+                 );
+             }
+         }
+-        // Representative literals across Ampere and Blackwell dies.
++        // Representative literals across Ada, Ampere and Blackwell dies.
++        assert_eq!(platform_from_pci(0x2684_10de), Some("ad102"));
+         assert_eq!(platform_from_pci(0x20b2_10de), Some("ga100"));
+         assert_eq!(platform_from_pci(0x2204_10de), Some("ga102"));
+         assert_eq!(platform_from_pci(0x2230_10de), Some("ga102"));
+@@ -409,7 +415,7 @@ mod tests {
+         assert_eq!(platform_from_pci(0x3182_10de), Some("gb300"));
+         assert_eq!(platform_from_pci(0x31c2_10de), Some("gb300"));
+         assert_eq!(platform_from_pci(0x31c3_10de), Some("gb300"));
+-        // Unlisted, Turing, Ada, and Hopper IDs stay None.
++        // Unlisted, Turing, other Ada, and Hopper IDs stay None.
+         assert_eq!(platform_from_pci(0x2e07_10de), None);
+         assert_eq!(platform_from_pci(0x1e02_10de), None);
+         assert_eq!(platform_from_pci(0x26b1_10de), None);
+diff --git a/helios/src/runtime_core/protobuf.rs b/helios/src/runtime_core/protobuf.rs
+index d5cdf4f..99d622f 100644
+--- a/helios/src/runtime_core/protobuf.rs
++++ b/helios/src/runtime_core/protobuf.rs
+@@ -73,9 +73,24 @@ pub(super) fn validate_core_parameters(contract: &wire::ModelContract) -> Result
+ }
+ 
+ pub(super) fn serving_contract(
+-    value: wire::ServingContract,
++    mut value: wire::ServingContract,
+     _prepared_concurrency: u64,
+ ) -> Result<serde_json::Value> {
++    if let Some(frontend) = value.model_contract.as_mut().and_then(|c| c.frontend.as_mut()) {
++        if let Some(reasoning) = frontend.reasoning.as_mut() {
++            if reasoning.kind == wire::ReasoningParserKind::ThinkTags as i32
++                && reasoning.open == "<think:opensource>"
++                && reasoning.close == "</think:opensource>"
++            {
++                reasoning.kind = wire::ReasoningParserKind::HyThink as i32;
++                if let Some(tools) = frontend.tools.as_mut() {
++                    if tools.kind == wire::ToolParserKind::GlmArgumentTags as i32 {
++                        tools.kind = wire::ToolParserKind::HyArgumentTags as i32;
++                    }
++                }
++            }
++        }
++    }
+     let Some(contract) = value.model_contract.as_ref() else {
+         return Err(invalid("unsupported prepared model contract version; re-export the model core"));
+     };

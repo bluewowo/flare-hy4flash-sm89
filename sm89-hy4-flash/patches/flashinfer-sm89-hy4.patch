@@ -1,0 +1,686 @@
+diff --git a/flashinfer/experimental/b12x/attention/dsa_indexer/_preparation.py b/flashinfer/experimental/b12x/attention/dsa_indexer/_preparation.py
+index ed442c0d..b860b0df 100644
+--- a/flashinfer/experimental/b12x/attention/dsa_indexer/_preparation.py
++++ b/flashinfer/experimental/b12x/attention/dsa_indexer/_preparation.py
+@@ -296,7 +296,7 @@ def compile_indexer(query_payload, config_payload, ordinal):
+                     out_indices=values["output_indices"],
+                     out_scores=values["output_scores"],
+                     launchers=(
+-                        {"paged": resolved[0], "tiled": None}
++                        {"paged": gathered.get("paged", resolved[0] if resolved else None), "tiled": None}
+                         if binding.route == "paged_tiled"
+                         else None
+                     ),
+@@ -332,18 +332,20 @@ def compile_indexer(query_payload, config_payload, ordinal):
+             raise RuntimeError("prepared fused DSA route did not resolve one launcher")
+         return {"fused": resolved[0]}
+     if route == "packed_contiguous":
+-        if "gather" not in gathered or not resolved:
++        contiguous = gathered.get("contiguous", resolved[0] if resolved else None)
++        if "gather" not in gathered or contiguous is None:
+             raise RuntimeError(
+                 "prepared contiguous DSA route did not resolve every launcher"
+             )
+         return {
+             "gather": gathered["gather"],
+-            "contiguous": resolved[0],
++            "contiguous": contiguous,
+             "tiled": MappingProxyType(tiled_launchers),
+         }
+-    if not resolved:
++    paged = gathered.get("paged", resolved[0] if resolved else None)
++    if paged is None:
+         raise RuntimeError("prepared paged DSA route did not resolve its scorer")
+-    return {"paged": resolved[0], "tiled": MappingProxyType(tiled_launchers)}
++    return {"paged": paged, "tiled": MappingProxyType(tiled_launchers)}
+ 
+ 
+ def _query(caps, invocation):
+diff --git a/flashinfer/experimental/b12x/attention/dsa_indexer/fused_indexer.py b/flashinfer/experimental/b12x/attention/dsa_indexer/fused_indexer.py
+index a3f99d78..78726a9c 100644
+--- a/flashinfer/experimental/b12x/attention/dsa_indexer/fused_indexer.py
++++ b/flashinfer/experimental/b12x/attention/dsa_indexer/fused_indexer.py
+@@ -974,6 +974,8 @@ def resolve_fused_indexer_path(
+     """
+     if not supports_fused_indexer(topk=topk, num_rows=num_rows, width=width):
+         return False
++    if compute_capability is not None and compute_capability < (9, 0):
++        return False
+     if int(topk) == 512 and num_heads is not None and int(num_heads) in {32, 64}:
+         # C4 (DSV4 heads=64, GLM-5.3-Flash heads=32): both RTX-class SM120 and
+         # GB10/SM121 use the same fixed-page scorer and top-k specialization.
+diff --git a/flashinfer/experimental/b12x/attention/dsa_indexer/paged.py b/flashinfer/experimental/b12x/attention/dsa_indexer/paged.py
+index 9cdcc292..302a1633 100644
+--- a/flashinfer/experimental/b12x/attention/dsa_indexer/paged.py
++++ b/flashinfer/experimental/b12x/attention/dsa_indexer/paged.py
+@@ -28,7 +28,7 @@ from b12x.attention.dsa_indexer.tiled_topk import (
+     run_row_topk,
+     run_tiled_topk,
+ )
+-from b12x._lib.compile_plan import launch_triton
++from b12x._lib.compile_plan import launch_triton, compile_only_launches_enabled
+ 
+ # Two-level fold: target slice width for level-1 pseudo-row parallelism and the
+ # cap that keeps the candidate buffers capacity-independent (~topk*8B*cap per
+@@ -575,6 +575,488 @@ def _resolve_binding_metadata(
+     return metadata, binding_scratch, active_width_override
+ 
+ 
++
++
++@triton.jit
++def _sm89_contiguous_logits_kernel(
++    q_ptr,
++    w_ptr,
++    k_ptr,
++    ks_ptr,
++    k_start_ptr,
++    k_end_ptr,
++    out_ptr,
++    q_stride_row,
++    w_stride_row,
++    num_k_tiles,
++    NUM_HEADS: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    BLOCK_Q: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++    CHUNK_K: tl.constexpr,
++):
++    q = tl.program_id(0)
++    kb = tl.program_id(1)
++    k0 = kb * CHUNK_K
++    offs_k = k0 + tl.arange(0, CHUNK_K)
++
++    ks = tl.load(k_start_ptr + q)
++    ke = tl.load(k_end_ptr + q)
++
++    q_tile = q // BLOCK_Q
++    q_local = q - q_tile * BLOCK_Q
++    k_tile = k0 // BLOCK_K
++    k_local = k0 - k_tile * BLOCK_K
++    out_base = (
++        q_tile.to(tl.int64) * num_k_tiles * (BLOCK_Q * BLOCK_K)
++        + k_tile.to(tl.int64) * (BLOCK_Q * BLOCK_K)
++        + q_local.to(tl.int64) * BLOCK_K
++        + k_local.to(tl.int64)
++    )
++    out_ptrs = out_ptr + out_base + tl.arange(0, CHUNK_K)
++
++    if (k0 >= ke) or (k0 + CHUNK_K <= ks):
++        tl.store(out_ptrs, tl.full((CHUNK_K,), float("-inf"), dtype=tl.float32))
++        return
++
++    offs_h = tl.arange(0, NUM_HEADS)
++    offs_d = tl.arange(0, HEAD_DIM)
++    q_tile_v = tl.load(
++        q_ptr + q.to(tl.int64) * q_stride_row + offs_h[:, None] * HEAD_DIM + offs_d[None, :]
++    )
++    w_v = tl.load(w_ptr + q.to(tl.int64) * w_stride_row + offs_h).to(tl.float32)
++    k_tile_v = tl.load(
++        k_ptr + offs_k[:, None].to(tl.int64) * HEAD_DIM + offs_d[None, :]
++    )
++    s_v = tl.load(ks_ptr + offs_k).to(tl.float32)
++
++    dots = tl.dot(q_tile_v, tl.trans(k_tile_v), out_dtype=tl.float32)
++    acc = tl.sum(tl.maximum(dots, 0.0) * w_v[:, None], axis=0) * s_v
++    valid = (offs_k >= ks) & (offs_k < ke)
++    acc = tl.where(valid, acc, float("-inf"))
++    tl.store(out_ptrs, acc)
++
++
++@triton.jit
++def _sm89_paged_supertile_logits_kernel(
++    q_ptr,
++    w_ptr,
++    cache_fp8_ptr,
++    cache_f32_ptr,
++    page_table_ptr,
++    seqlens_ptr,
++    out_ptr,
++    q_stride_row,
++    w_stride_row,
++    pt_stride_row,
++    page_table_width,
++    source_page_offset,
++    cache_stride_bytes,
++    cache_stride_f32,
++    num_k_tiles,
++    NUM_HEADS: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    PAGE_SIZE: tl.constexpr,
++    BLOCK_Q: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++    CACHE_SCALE_OFFSET_F32: tl.constexpr,
++):
++    q = tl.program_id(0)
++    local_page = tl.program_id(1)
++    k0 = local_page * PAGE_SIZE
++    global_page = source_page_offset + local_page
++    global_k0 = global_page * PAGE_SIZE
++
++    q_tile = q // BLOCK_Q
++    q_local = q - q_tile * BLOCK_Q
++    k_tile = k0 // BLOCK_K
++    k_local = k0 - k_tile * BLOCK_K
++    out_base = (
++        q_tile.to(tl.int64) * num_k_tiles * (BLOCK_Q * BLOCK_K)
++        + k_tile.to(tl.int64) * (BLOCK_Q * BLOCK_K)
++        + q_local.to(tl.int64) * BLOCK_K
++        + k_local.to(tl.int64)
++    )
++    out_ptrs = out_ptr + out_base + tl.arange(0, PAGE_SIZE)
++
++    seqlen = tl.load(seqlens_ptr + q)
++    if (global_k0 >= seqlen) or (global_page >= page_table_width):
++        tl.store(out_ptrs, tl.full((PAGE_SIZE,), float("-inf"), dtype=tl.float32))
++        return
++
++    page_id = tl.load(page_table_ptr + q.to(tl.int64) * pt_stride_row + global_page)
++    if page_id < 0:
++        tl.store(out_ptrs, tl.full((PAGE_SIZE,), float("-inf"), dtype=tl.float32))
++        return
++
++    offs_h = tl.arange(0, NUM_HEADS)
++    offs_d = tl.arange(0, HEAD_DIM)
++    offs_p = tl.arange(0, PAGE_SIZE)
++
++    q_tile_v = tl.load(
++        q_ptr + q.to(tl.int64) * q_stride_row + offs_h[:, None] * HEAD_DIM + offs_d[None, :]
++    )
++    w_v = tl.load(w_ptr + q.to(tl.int64) * w_stride_row + offs_h).to(tl.float32)
++    k_tile_v = tl.load(
++        cache_fp8_ptr
++        + page_id.to(tl.int64) * cache_stride_bytes
++        + offs_p[:, None].to(tl.int64) * HEAD_DIM
++        + offs_d[None, :]
++    )
++    s_v = tl.load(
++        cache_f32_ptr
++        + page_id.to(tl.int64) * cache_stride_f32
++        + CACHE_SCALE_OFFSET_F32
++        + offs_p
++    ).to(tl.float32)
++
++    dots = tl.dot(q_tile_v, tl.trans(k_tile_v), out_dtype=tl.float32)
++    acc = tl.sum(tl.maximum(dots, 0.0) * w_v[:, None], axis=0) * s_v
++    valid = (global_k0 + offs_p) < seqlen
++    acc = tl.where(valid, acc, float("-inf"))
++    tl.store(out_ptrs, acc)
++
++
++@triton.jit
++def _sm89_contiguous_logits_tiled_q_kernel(
++    q_ptr,
++    w_ptr,
++    k_ptr,
++    ks_ptr,
++    k_start_ptr,
++    k_end_ptr,
++    out_ptr,
++    q_stride_row,
++    w_stride_row,
++    num_k_tiles,
++    Q_ROWS,
++    NUM_HEADS: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    BLOCK_Q: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++    CHUNK_K: tl.constexpr,
++    TILE_Q: tl.constexpr,
++):
++    qb = tl.program_id(0)
++    kb = tl.program_id(1)
++    q0 = qb * TILE_Q
++    k0 = kb * CHUNK_K
++    offs_q = q0 + tl.arange(0, TILE_Q)
++    q_valid = offs_q < Q_ROWS
++    offs_k = k0 + tl.arange(0, CHUNK_K)
++
++    ks = tl.load(k_start_ptr + offs_q, mask=q_valid, other=0)
++    ke = tl.load(k_end_ptr + offs_q, mask=q_valid, other=0)
++
++    k_tile = k0 // BLOCK_K
++    k_local = k0 - k_tile * BLOCK_K
++    q_tile = q0 // BLOCK_Q
++    q_local0 = q0 - q_tile * BLOCK_Q
++    out_base = (
++        q_tile.to(tl.int64) * num_k_tiles * (BLOCK_Q * BLOCK_K)
++        + k_tile.to(tl.int64) * (BLOCK_Q * BLOCK_K)
++        + (q_local0 + tl.arange(0, TILE_Q))[:, None].to(tl.int64) * BLOCK_K
++        + k_local.to(tl.int64)
++        + tl.arange(0, CHUNK_K)[None, :]
++    )
++
++    max_ke = tl.max(ke, axis=0)
++    min_ks = tl.min(ks, axis=0)
++    if (k0 >= max_ke) or (k0 + CHUNK_K <= min_ks):
++        tl.store(out_ptr + out_base, tl.full((TILE_Q, CHUNK_K), float("-inf"), dtype=tl.float32), mask=q_valid[:, None])
++        return
++
++    offs_qh = tl.arange(0, TILE_Q * NUM_HEADS)
++    q_idx = q0 + (offs_qh // NUM_HEADS)
++    h_idx = offs_qh % NUM_HEADS
++    offs_d = tl.arange(0, HEAD_DIM)
++    qh_valid = q_idx < Q_ROWS
++
++    q_mat = tl.load(
++        q_ptr + q_idx[:, None].to(tl.int64) * q_stride_row + h_idx[:, None].to(tl.int64) * HEAD_DIM + offs_d[None, :],
++        mask=qh_valid[:, None],
++        other=0.0,
++    )
++    k_mat = tl.load(k_ptr + offs_k[:, None].to(tl.int64) * HEAD_DIM + offs_d[None, :])
++    dots = tl.dot(q_mat, tl.trans(k_mat), out_dtype=tl.float32)
++
++    offs_h = tl.arange(0, NUM_HEADS)
++    w_mat = tl.load(
++        w_ptr + offs_q[:, None].to(tl.int64) * w_stride_row + offs_h[None, :],
++        mask=q_valid[:, None],
++        other=0.0,
++    ).to(tl.float32)
++    s_v = tl.load(ks_ptr + offs_k).to(tl.float32)
++
++    dots3 = tl.reshape(dots, (TILE_Q, NUM_HEADS, CHUNK_K))
++    acc = tl.sum(tl.maximum(dots3, 0.0) * w_mat[:, :, None], axis=1) * s_v[None, :]
++    valid = (offs_k[None, :] >= ks[:, None]) & (offs_k[None, :] < ke[:, None])
++    acc = tl.where(valid, acc, float("-inf"))
++    tl.store(out_ptr + out_base, acc, mask=q_valid[:, None])
++
++
++@triton.jit
++def _sm89_paged_supertile_tiled_kernel(
++    q_ptr,
++    w_ptr,
++    cache_fp8_ptr,
++    cache_f32_ptr,
++    page_table_ptr,
++    seqlens_ptr,
++    out_ptr,
++    q_stride_row,
++    w_stride_row,
++    pt_stride_row,
++    page_table_width,
++    source_page_offset,
++    cache_stride_bytes,
++    cache_stride_f32,
++    num_k_tiles,
++    NUM_HEADS: tl.constexpr,
++    HEAD_DIM: tl.constexpr,
++    PAGE_SIZE: tl.constexpr,
++    BLOCK_Q: tl.constexpr,
++    BLOCK_K: tl.constexpr,
++    CACHE_SCALE_OFFSET_F32: tl.constexpr,
++    PAGES_PER_CTA: tl.constexpr,
++):
++    q = tl.program_id(0)
++    pb = tl.program_id(1)
++    page0 = pb * PAGES_PER_CTA
++    q_tile = q // BLOCK_Q
++    q_local = q - q_tile * BLOCK_Q
++    seqlen = tl.load(seqlens_ptr + q)
++
++    offs_h = tl.arange(0, NUM_HEADS)
++    offs_d = tl.arange(0, HEAD_DIM)
++    offs_p = tl.arange(0, PAGE_SIZE)
++
++    first_global_page = source_page_offset + page0
++    if (first_global_page * PAGE_SIZE >= seqlen) or (first_global_page >= page_table_width):
++        for i in tl.static_range(PAGES_PER_CTA):
++            lp = page0 + i
++            k0 = lp * PAGE_SIZE
++            k_tile = k0 // BLOCK_K
++            k_local = k0 - k_tile * BLOCK_K
++            out_base = (
++                q_tile.to(tl.int64) * num_k_tiles * (BLOCK_Q * BLOCK_K)
++                + k_tile.to(tl.int64) * (BLOCK_Q * BLOCK_K)
++                + q_local.to(tl.int64) * BLOCK_K
++                + k_local.to(tl.int64)
++            )
++            tl.store(out_ptr + out_base + offs_p, tl.full((PAGE_SIZE,), float("-inf"), dtype=tl.float32))
++        return
++
++    q_tile_v = tl.load(q_ptr + q.to(tl.int64) * q_stride_row + offs_h[:, None] * HEAD_DIM + offs_d[None, :])
++    w_v = tl.load(w_ptr + q.to(tl.int64) * w_stride_row + offs_h).to(tl.float32)
++
++    for i in tl.static_range(PAGES_PER_CTA):
++        lp = page0 + i
++        k0 = lp * PAGE_SIZE
++        gp = source_page_offset + lp
++        gk0 = gp * PAGE_SIZE
++        k_tile = k0 // BLOCK_K
++        k_local = k0 - k_tile * BLOCK_K
++        out_base = (
++            q_tile.to(tl.int64) * num_k_tiles * (BLOCK_Q * BLOCK_K)
++            + k_tile.to(tl.int64) * (BLOCK_Q * BLOCK_K)
++            + q_local.to(tl.int64) * BLOCK_K
++            + k_local.to(tl.int64)
++        )
++        out_ptrs = out_ptr + out_base + offs_p
++        if (gk0 >= seqlen) or (gp >= page_table_width):
++            tl.store(out_ptrs, tl.full((PAGE_SIZE,), float("-inf"), dtype=tl.float32))
++        else:
++            page_id = tl.load(page_table_ptr + q.to(tl.int64) * pt_stride_row + gp)
++            if page_id < 0:
++                tl.store(out_ptrs, tl.full((PAGE_SIZE,), float("-inf"), dtype=tl.float32))
++            else:
++                k_tile_v = tl.load(
++                    cache_fp8_ptr
++                    + page_id.to(tl.int64) * cache_stride_bytes
++                    + offs_p[:, None].to(tl.int64) * HEAD_DIM
++                    + offs_d[None, :]
++                )
++                s_v = tl.load(
++                    cache_f32_ptr
++                    + page_id.to(tl.int64) * cache_stride_f32
++                    + CACHE_SCALE_OFFSET_F32
++                    + offs_p
++                ).to(tl.float32)
++                dots = tl.dot(q_tile_v, tl.trans(k_tile_v), out_dtype=tl.float32)
++                acc = tl.sum(tl.maximum(dots, 0.0) * w_v[:, None], axis=0) * s_v
++                valid = (gk0 + offs_p) < seqlen
++                tl.store(out_ptrs, tl.where(valid, acc, float("-inf")))
++
++
++def _is_sm89_or_older(device: torch.device) -> bool:
++    if device.type != "cuda":
++        return False
++    return torch.cuda.get_device_capability(device)[0] < 9
++
++
++def _run_sm89_contiguous_logits(
++    *,
++    q_fp8: torch.Tensor,
++    weights: torch.Tensor,
++    k_quant: torch.Tensor,
++    k_scale: torch.Tensor,
++    k_start: torch.Tensor,
++    k_end: torch.Tensor,
++    tile_logits: torch.Tensor,
++    tile_num_k_tiles: int,
++    block_q: int,
++    block_k: int,
++    launcher=None,
++    launcher_sink=None,
++) -> torch.Tensor:
++    q_rows, num_heads, head_dim = q_fp8.shape
++    supertile_tokens = int(tile_num_k_tiles) * int(block_k)
++    use_tiled = (
++        int(q_rows) >= 4
++        and int(block_q) % 4 == 0
++        and int(block_k) % 128 == 0
++        and supertile_tokens % 128 == 0
++    )
++    if use_tiled:
++        tile_q = 4
++        chunk_k = 128
++        grid = (triton.cdiv(int(q_rows), tile_q), supertile_tokens // chunk_k, 1)
++        args = (
++            q_fp8,
++            weights,
++            k_quant,
++            k_scale,
++            k_start,
++            k_end,
++            tile_logits,
++            int(q_fp8.stride(0)),
++            int(weights.stride(0)),
++            int(tile_num_k_tiles),
++            int(q_rows),
++            int(num_heads),
++            int(head_dim),
++            int(block_q),
++            int(block_k),
++            chunk_k,
++            tile_q,
++        )
++        kernel = _sm89_contiguous_logits_tiled_q_kernel
++    else:
++        chunk_k = 64
++        grid = (int(q_rows), supertile_tokens // chunk_k, 1)
++        args = (
++            q_fp8,
++            weights,
++            k_quant,
++            k_scale,
++            k_start,
++            k_end,
++            tile_logits,
++            int(q_fp8.stride(0)),
++            int(weights.stride(0)),
++            int(tile_num_k_tiles),
++            int(num_heads),
++            int(head_dim),
++            int(block_q),
++            int(block_k),
++            chunk_k,
++        )
++        kernel = _sm89_contiguous_logits_kernel
++    if launcher is not None and not compile_only_launches_enabled():
++        launcher[grid](*args)
++    else:
++        resolved = launch_triton(kernel, grid, *args, num_warps=4)
++        if launcher_sink is not None:
++            launcher_sink["contiguous"] = resolved
++    return tile_logits
++
++
++def _run_sm89_paged_supertile_logits(
++    *,
++    q_fp8: torch.Tensor,
++    weights: torch.Tensor,
++    index_k_cache: torch.Tensor,
++    real_page_table: torch.Tensor,
++    seqlens_per_query: torch.Tensor,
++    tile_logits: torch.Tensor,
++    source_page_offset: int,
++    output_width_tokens: int,
++    page_size: int,
++    tile_block_q: int,
++    tile_block_k: int,
++    launcher=None,
++    launcher_sink=None,
++) -> torch.Tensor:
++    q_rows, num_heads, head_dim = q_fp8.shape
++    num_k_tiles = int(output_width_tokens) // int(tile_block_k)
++    num_pages = int(output_width_tokens) // int(page_size)
++    cache_fp8 = index_k_cache.view(torch.float8_e4m3fn)
++    cache_f32 = index_k_cache.view(torch.float32)
++    use_tiled = (int(q_rows) >= 4) and (num_pages % 4 == 0)
++    if use_tiled:
++        pages_per_cta = 4
++        grid = (int(q_rows), num_pages // pages_per_cta, 1)
++        args = (
++            q_fp8,
++            weights,
++            cache_fp8,
++            cache_f32,
++            real_page_table,
++            seqlens_per_query,
++            tile_logits,
++            int(q_fp8.stride(0)),
++            int(weights.stride(0)),
++            int(real_page_table.stride(0)),
++            int(real_page_table.shape[1]),
++            int(source_page_offset),
++            int(index_k_cache.stride(0)),
++            int(index_k_cache.stride(0)) // 4,
++            int(num_k_tiles),
++            int(num_heads),
++            int(head_dim),
++            int(page_size),
++            int(tile_block_q),
++            int(tile_block_k),
++            int(page_size * head_dim) // 4,
++            pages_per_cta,
++        )
++        kernel = _sm89_paged_supertile_tiled_kernel
++    else:
++        grid = (int(q_rows), num_pages, 1)
++        args = (
++            q_fp8,
++            weights,
++            cache_fp8,
++            cache_f32,
++            real_page_table,
++            seqlens_per_query,
++            tile_logits,
++            int(q_fp8.stride(0)),
++            int(weights.stride(0)),
++            int(real_page_table.stride(0)),
++            int(real_page_table.shape[1]),
++            int(source_page_offset),
++            int(index_k_cache.stride(0)),
++            int(index_k_cache.stride(0)) // 4,
++            int(num_k_tiles),
++            int(num_heads),
++            int(head_dim),
++            int(page_size),
++            int(tile_block_q),
++            int(tile_block_k),
++            int(page_size * head_dim) // 4,
++        )
++        kernel = _sm89_paged_supertile_logits_kernel
++    if launcher is not None and not compile_only_launches_enabled():
++        launcher[grid](*args)
++    else:
++        resolved = launch_triton(kernel, grid, *args, num_warps=4)
++        if launcher_sink is not None:
++            launcher_sink["paged"] = resolved
++    return tile_logits
++
++
+ def _prepare_shared_paged_supertile(
+     *,
+     index_k_cache: torch.Tensor,
+@@ -1087,42 +1569,75 @@ def index_topk_fp8(
+                 launcher=None if launchers is None else launchers["gather"],
+                 launcher_sink=launcher_sink,
+             )
+-            logits = run_contiguous_logits_kernel(
+-                q_fp8=q_fp8,
+-                weights=weights,
+-                k_quant=k_quant,
+-                k_scale=k_scale,
+-                k_start=k_start,
+-                k_end=k_end,
+-                tile_logits=tile_logits,
+-                tile_k_offset=0,
+-                tile_num_k_tiles=supertile_k_tiles,
+-                prefill_block_k=topk_block_k,
+-                launcher=None if launchers is None else launchers["contiguous"],
+-            )
++            if _is_sm89_or_older(q_fp8.device):
++                logits = _run_sm89_contiguous_logits(
++                    q_fp8=q_fp8,
++                    weights=weights,
++                    k_quant=k_quant,
++                    k_scale=k_scale,
++                    k_start=k_start,
++                    k_end=k_end,
++                    tile_logits=tile_logits,
++                    tile_num_k_tiles=supertile_k_tiles,
++                    block_q=_PAGED_INDEX_TILE_BLOCK_Q,
++                    block_k=topk_block_k,
++                    launcher=None if launchers is None else launchers["contiguous"],
++                    launcher_sink=launcher_sink,
++                )
++            else:
++                logits = run_contiguous_logits_kernel(
++                    q_fp8=q_fp8,
++                    weights=weights,
++                    k_quant=k_quant,
++                    k_scale=k_scale,
++                    k_start=k_start,
++                    k_end=k_end,
++                    tile_logits=tile_logits,
++                    tile_k_offset=0,
++                    tile_num_k_tiles=supertile_k_tiles,
++                    prefill_block_k=topk_block_k,
++                    launcher=None if launchers is None else launchers["contiguous"],
++                )
+             # The shared scorer consumes local supertile K bounds, but tiled
+             # top-k clips against global raw-token offsets below.
+             topk_lengths = lengths_for_kernel
+         else:
+-            logits = run_paged_supertile_logits_kernel(
+-                q_fp8=q_fp8,
+-                weights=weights,
+-                index_k_cache=index_k_cache,
+-                real_page_table=page_table_for_kernel,
+-                seqlens_per_query=lengths_for_kernel,
+-                active_width=active_width,
+-                tile_logits=tile_logits,
+-                source_page_offset=page_begin,
+-                output_width_tokens=supertile_tokens,
+-                page_size=page_size,
+-                tile_block_q=_PAGED_INDEX_TILE_BLOCK_Q,
+-                tile_block_k=_PAGED_INDEX_TILE_BLOCK_K,
+-                preinitialize_tile_logits=False,
+-                stream_scorer=stream_scorer,
+-                persistent_ctas=int(scratch.persistent_scorer_ctas),
+-                stream_ctas=int(scratch.stream_scorer_ctas),
+-                launcher=None if launchers is None else launchers["paged"],
+-            )
++            if _is_sm89_or_older(q_fp8.device):
++                logits = _run_sm89_paged_supertile_logits(
++                    q_fp8=q_fp8,
++                    weights=weights,
++                    index_k_cache=index_k_cache,
++                    real_page_table=page_table_for_kernel,
++                    seqlens_per_query=lengths_for_kernel,
++                    tile_logits=tile_logits,
++                    source_page_offset=page_begin,
++                    output_width_tokens=supertile_tokens,
++                    page_size=page_size,
++                    tile_block_q=_PAGED_INDEX_TILE_BLOCK_Q,
++                    tile_block_k=_PAGED_INDEX_TILE_BLOCK_K,
++                    launcher=None if launchers is None else launchers["paged"],
++                    launcher_sink=launcher_sink,
++                )
++            else:
++                logits = run_paged_supertile_logits_kernel(
++                    q_fp8=q_fp8,
++                    weights=weights,
++                    index_k_cache=index_k_cache,
++                    real_page_table=page_table_for_kernel,
++                    seqlens_per_query=lengths_for_kernel,
++                    active_width=active_width,
++                    tile_logits=tile_logits,
++                    source_page_offset=page_begin,
++                    output_width_tokens=supertile_tokens,
++                    page_size=page_size,
++                    tile_block_q=_PAGED_INDEX_TILE_BLOCK_Q,
++                    tile_block_k=_PAGED_INDEX_TILE_BLOCK_K,
++                    preinitialize_tile_logits=False,
++                    stream_scorer=stream_scorer,
++                    persistent_ctas=int(scratch.persistent_scorer_ctas),
++                    stream_ctas=int(scratch.stream_scorer_ctas),
++                    launcher=None if launchers is None else launchers["paged"],
++                )
+             topk_lengths = lengths_for_kernel
+         if not logits.is_contiguous():
+             raise RuntimeError(
+diff --git a/flashinfer/experimental/b12x/moe/_shared/kernels/w8a8/weights.py b/flashinfer/experimental/b12x/moe/_shared/kernels/w8a8/weights.py
+index 98ba0dc1..4e51cca5 100644
+--- a/flashinfer/experimental/b12x/moe/_shared/kernels/w8a8/weights.py
++++ b/flashinfer/experimental/b12x/moe/_shared/kernels/w8a8/weights.py
+@@ -279,6 +279,20 @@ def prepare_w8a8_mxfp8_weights(
+                 f"{name}_alpha = {name}_scale_2 / a_gscale is non-finite; a "
+                 "zero activation global scale is a preparation error"
+             )
++    # On SM89 (< SM90), MmaMXF8Op TMA 128x4 swizzle hardware does not exist;
++    # keep unswizzled row-major [E, N, K//32] UE8M0 scales for the SM89 kernel.
++    if w13_values.is_cuda and torch.cuda.get_device_capability(w13_values.device)[0] < 9:
++        return PreparedW8A8MXFP8Weights(
++            w13_values=w13_values,
++            w2_values=w2_values,
++            w13_sf_swizzled=w13_grid.view(torch.uint8).contiguous(),
++            w2_sf_swizzled=w2_grid.view(torch.uint8).contiguous(),
++            w13_alpha=w13_alpha,
++            w2_alpha=w2_alpha,
++            num_experts=num_experts,
++            hidden_size=hidden_size,
++            intermediate_size=intermediate_size,
++        )
+     # One canonical swizzle: swizzle_block_scale already pads rows to 128 and
+     # scale columns to 4, so no second shape contract is asserted here.
+     if w13_split_halves(intermediate_size):
