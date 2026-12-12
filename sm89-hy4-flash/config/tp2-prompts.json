@@ -1,0 +1,22 @@
+[
+  "用中文详细讲解中国古代木构建筑的立柱、横梁、斗拱、屋顶和地基。依次解释每个构件的制作、受力和维修过程，分节组织，写满至少3000字。",
+  "实现一个只依赖 Python 标准库的带过期时间的 LRU 缓存，支持并发访问。请包含完整类型注解和详细单元测试，至少 100 行。",
+  "请写一篇详细的中文科普文章解释地球板块运动、地震和火山的关系，列出实际案例和观测方法，至少写 3000 字。",
+  "Explain database snapshot isolation and serializability in 2000 words. Include SQL transactions, concrete examples, and a testing plan.",
+  "写一篇2000字的推理小说。地点在苏州的博物馆，第一人称，要有三个线索和两个误导。",
+  "给定一个加权无向图，分别推导最小生成树的两个算法并严格证明，给出复杂度和两组逐步运行示例，写满2000字。",
+  "用中文解释开源软件开发中代码审查、自动化测试和部署流程，每部分包含五个详细步骤。",
+  "Implement an async Python task scheduler with retries, cancellation, graceful shutdown and tests. At least 150 lines.",
+  "给初中生讲解平面几何中勾股定理的三种不同证明，附习题和详细解析，写足三千字。",
+  "用中文写一份针对中型公司的数据库迁移方案，涵盖上线流程、监控、回滚及示例命令，至少3000字。",
+  "Describe the evolution of English pronunciation since the Middle Ages in 2000 words with dozens of examples.",
+  "请实现一个通用的 C++20 线程安全阻塞队列，包含单元测试和构建方法，100行以上。",
+  "请用第一人称写一篇关于沙漠探险的三千字短篇小说，结尾出乎意料。",
+  "请详细推导贝叶斯公式，并给出三道例题，逐步展示如何求解，至少2000字。",
+  "请用中文详细介绍宋朝的茶文化，结合历史典籍和民间故事，全文3000字以上。",
+  "Write a complete pure Python parser for simple arithmetic expressions, including tests, error messages and examples. At least 150 lines.",
+  "介绍从木材选料到组装一把圈椅的全过程，列举每步容易出现的错误，写满至少2000字。",
+  "Give a detailed guide to building a reliable distributed cache, discussing consistency and failure modes in 2000 words.",
+  "请系统介绍光合作用的每个阶段并附上高中生易懂的实验描述和详细分析，至少3000字。",
+  "编写一个基于 SQLite 的 Python 命令行记账程序，带测试用例和示例数据，150行以上。"
+]

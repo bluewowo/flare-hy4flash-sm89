@@ -13,7 +13,8 @@
 
 - **Part 1 — 双卡 2× RTX 4090 48G（TP2 MXFP4 高精度混合量化）**：[完整复现教程 → `sm89-hy4-flash/docs/PART1_TP2_MXFP4.md`](sm89-hy4-flash/docs/PART1_TP2_MXFP4.md)
   - 41 层 MoE 路由专家转为 OCP **MXFP4**（`E2M1 + UE8M0 K/32`，`cos ≈ 0.9937`，16/16 专家零跳过全算）；Attention / 共享专家 / DFly2 / Engram 保持 MXFP8/BF16；
-  - 仅需 **2 张 RTX 4090 48G + ≥192 GiB 主机 RAM**，支持完整 `16384` 高清识图、~**383K–405K** 纯显存 KV + 64 GiB 内存前缀缓存、**4 并发 382 tokens/s**。
+  - [紧凑图与 MoE 专用部署档](sm89-hy4-flash/docs/TP2_COMPACT_MOE.md)在配套引擎和核心上实测 **456,960 tokens 共享窗口**，每卡预留 1,110 MiB。单路 20 题合计 **153.68 tok/s**，456,834 tokens 单路检索首字耗时 **57.35 秒**。
+  - 通用导出档使用 **2 张 RTX 4090 48G + ≥192 GiB 主机 RAM**，支持完整 `16384` 高清识图、~**383K–405K** 纯显存 KV + 64 GiB 内存前缀缓存、**4 并发 382 tokens/s**。
 - **Part 2 — 四卡 4× RTX 4090 48G（TP4 原生 FP8 / MXFP8 路线）**：[完整复现教程 → `sm89-hy4-flash/docs/PART2_TP4_FP8.md`](sm89-hy4-flash/docs/PART2_TP4_FP8.md)
   - 彻底放弃 4-bit 量化，全部 41 层 512 专家保留 **MXFP8**（`E4M3 + UE8M0 K/32`，`cos = 0.99961–0.99970`），通过自研 Roofline 分治 **W8A16 BF16-TC Triton MoE**（`sm89_fp8_moe.py`）在无 SM120 块缩放指令的 4090 上跑出满血性能；
   - 需要 **4 张同 PCIe Switch 的 RTX 4090 48G + ≥192 GiB 主机 RAM**，**4 并发 444 tokens/s**，Prefill 逼近 **10,000 tokens/s**，提供 **`556K`（`chunk=8192` 极速档）** 与 **`~650K`（`chunk=4096` 超长上下文档）** 双档可选。
@@ -23,7 +24,9 @@
 
 ## 实测性能总览（RTX 4090 48G × 2 / × 4，Flare `v0.7.3`）
 
-所有成绩均在完整保留 **`16384` patch（`2048×2048` px）高清识图**、**60.9 GiB 主机 RAM Engram**、**固定 `width=3` MTP 投机解码**、**16/16 路由专家零跳过** 条件下实测获得：
+下表的 TP2 列为通用导出档。紧凑图档的预填充按输入长度分组，解码按单题、20 题分别报告，[查看测速条件与命令](sm89-hy4-flash/docs/TP2_COMPACT_MOE.md#复核性能)。
+
+表内成绩均在完整保留 **`16384` patch（`2048×2048` px）高清识图**、**60.9 GiB 主机 RAM Engram**、**固定 `width=3` MTP 投机解码**、**16/16 路由专家零跳过** 条件下实测获得：
 
 | 指标 | **Part 1: 2× RTX 4090 48G (TP2 MXFP4)** | **Part 2: 4× RTX 4090 48G (TP4 FP8, `chunk=8192`)** | **Part 2: 4× RTX 4090 48G (TP4 FP8, `chunk=4096`)** |
 |---|---:|---:|---:|
@@ -60,11 +63,14 @@ flare-hy4flash-sm89/
     ├── scripts/
     │   ├── setup_env.sh                          # 一键编译 flare v0.7.3 并搭建/打补丁导出环境
     │   ├── export_tp2_mxfp4.sh                   # Part 1 (2×4090) 导出脚本
+    │   ├── benchmark_tp2.py                      # 单路 20 题、按长度检索和首字时间
+    │   ├── prepare_tp2_kernels.py                # 提取双卡专用投影与索引内核源码
     │   ├── serve_tp2_mxfp4.sh                    # Part 1 (2×4090) 服务启动脚本
     │   ├── export_tp4_fp8.sh                     # Part 2 (4×4090) 导出脚本
     │   ├── serve_tp4_fp8.sh                      # Part 2 (4×4090) 服务启动脚本
     │   └── verify_deployment.py                  # 全功能 + 1/2/4 并发 + 长文 NIAH 自动化验收脚本
     └── docs/
+        ├── TP2_COMPACT_MOE.md                    # 紧凑图部署、内存布局和性能复核
         ├── PART1_TP2_MXFP4.md                    # Part 1: 2× RTX 4090 48G (TP2 MXFP4) 从零复现指南
         ├── PART2_TP4_FP8.md                      # Part 2: 4× RTX 4090 48G (TP4 FP8) 从零复现指南
         └── SM89_ARCHITECTURE_AND_TUNING.md       # SM89 算子设计、调优方法论与高频排错总表

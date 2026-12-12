@@ -1,6 +1,8 @@
 # Part 1：双卡 2× RTX 4090 48G（TP2 MXFP4）完整部署与调优指南
 
-本方案将 **Tencent Hy4-Flash** 全部 42 层主干权重完整装入 **2 张 RTX 4090 48G（96 GiB VRAM）**，60.9 GiB Engram 表常驻主机内存，实现 **16/16 路由专家零跳过全算**、完整 **`16384` patch（`2048×2048` px）高清识图**、**383K–405K 纯显存 KV + 56–64 GiB 内存前缀缓存**，以及 **4 并发 381.9 tok/s 硬件解码**。
+> 下文为可从权重导出的通用档。已有匹配引擎与签名核心时，请参阅[紧凑图与 MoE 专用档](TP2_COMPACT_MOE.md)。该档保留视觉图，实测 456,960 共享 KV tokens，最大预填充块 4,096，单路 20 题合计 153.68 tok/s。通用导出不会自动复现专用档的显存布局。
+
+通用档将 **Tencent Hy4-Flash** 全部 42 层主干权重完整装入 **2 张 RTX 4090 48G（96 GiB VRAM）**，60.9 GiB Engram 表常驻主机内存，实现 **16/16 路由专家零跳过全算**、完整 **`16384` patch（`2048×2048` px）高清识图**、**383K–405K 纯显存 KV + 56–64 GiB 内存前缀缓存**，以及 **4 并发 381.9 tok/s 硬件解码**。
 
 ---
 
@@ -81,6 +83,8 @@ bash sm89-hy4-flash/scripts/serve_tp2_mxfp4.sh \
 - 满显存（不传 `--memory-limit`）KV 池约 **`~405,000` tokens**；若因其他常驻进程需预留少许显存（如 `--memory-limit=-620M`），仍可保住 **`383,488` KV tokens** + **`56.0 GiB` 主机前缀缓存**。
 
 ### 步骤 5：运行验收脚本
+
+确认服务实际容量后选择检索长度。单路分长度测速可执行 `python3 sm89-hy4-flash/scripts/benchmark_tp2.py --prefill 512 1024 2048 4096 8192 16384 32768`。逐条检查缓存命中与实际输入长度。
 ```bash
 python sm89-hy4-flash/scripts/verify_deployment.py \
   --base-url http://127.0.0.1:8075 \

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Part 1: Serve Hy4-Flash SM89 MXFP4 on 2x RTX 4090 48G (TP2) using Flare v0.7.3
 #
+# Use --compact-moe after CORE only with the matched engine, placement and core.
 # Usage:
 #   export WORK_DIR=/path/to/flare-hy4-work
 #   export CUDA_VISIBLE_DEVICES=0,1
@@ -9,11 +10,46 @@
 
 set -euo pipefail
 
-CORE="${1:?Usage: serve_tp2_mxfp4.sh <core/model.safetensors> [extra flare args...]}"
+CORE="${1:?Usage: serve_tp2_mxfp4.sh CORE [--compact-moe] [--check] [extra flare args...]}"
 shift
 
 WORK_DIR="${WORK_DIR:?Set WORK_DIR to your setup_env.sh workspace}"
-FLARE_BIN="${FLARE_BIN:-$WORK_DIR/flare}"
+profile=standard
+if [[ ${1:-} == --compact-moe ]]; then
+  profile=compact
+  shift
+fi
+check=false
+if [[ ${1:-} == --check ]]; then
+  check=true
+  shift
+fi
+
+verify_digest() {
+  local actual
+  actual=$(sha256sum < "$1")
+  if [[ ${actual%% *} != "$2" ]]; then
+    echo "Unexpected $3 digest for $1" >&2
+    exit 1
+  fi
+}
+
+if [[ $profile == compact ]]; then
+  FLARE_BIN="${FLARE_BIN:-$WORK_DIR/compact/flare}"
+  FLARE_BIN=$(realpath -e -- "$FLARE_BIN")
+  # The executable resolves its placement relative to its physical path.
+  verify_digest "$FLARE_BIN" c48311334f3193c3d17fb2c0b6b5b04764f372e67551b37720169614b3e06251 engine
+  [[ ${FLARE_BIN##*/} == flare ]] || {
+    echo "The compact executable must be named flare beside flare.placement.json" >&2
+    exit 1
+  }
+  verify_digest "$FLARE_BIN.placement.json" 254563e15f53db6f457eb7eea628f700741bd4312f5ae30ee924f13d4cbc8e66 placement
+  verify_digest "$CORE" d4c2f4be29f8d9991d95841fe9bc60bddce3158bbccdd489160818d9d3d871dc manifest
+  scheduling=(--scheduler-policy throughput --memory-limit=-1110M)
+else
+  FLARE_BIN="${FLARE_BIN:-$WORK_DIR/flare}"
+  scheduling=(--scheduler-policy balanced --host-prefix-cache-limit "${HOST_PREFIX_CACHE_LIMIT:-64G}")
+fi
 CONFIG="${CONFIG:-$WORK_DIR/ignition.toml}"
 PUBLISHER="${PUBLISHER:-$WORK_DIR/development-publisher.json}"
 TRUST_STORE="${TRUST_STORE:-$WORK_DIR/trust.toml}"
@@ -24,6 +60,13 @@ export CUDA_DEVICE_MAX_CONNECTIONS=32
 export NCCL_P2P_LEVEL="${NCCL_P2P_LEVEL:-SYS}"
 export HF_HUB_OFFLINE=1
 
+if [[ $check == true || $profile == compact ]]; then
+  [[ -x $FLARE_BIN && -s $CORE && -r $CONFIG && -r $TRUST_STORE ]] || {
+    echo "Check the engine, core, configuration and trust store paths" >&2
+    exit 1
+  }
+fi
+
 FINGERPRINT="$(python3 - "$PUBLISHER" << 'PY'
 import base64, hashlib, json, sys
 profile = json.load(open(sys.argv[1]))
@@ -33,6 +76,11 @@ raw = bytes(key) if isinstance(key, list) else base64.b64decode(key)
 print(hashlib.sha256(raw).hexdigest())
 PY
 )"
+
+if [[ $check == true ]]; then
+  printf 'TP2 %s profile, engine %s, core %s\n' "$profile" "$FLARE_BIN" "$CORE"
+  exec "$FLARE_BIN" --version
+fi
 
 ulimit -Sn 65536
 
@@ -46,10 +94,9 @@ exec "$FLARE_BIN" run "$CORE" \
   --bypass-performance-check \
   --embedding-table-storage ram \
   --kv-cache-limit memory \
-  --host-prefix-cache-limit "${HOST_PREFIX_CACHE_LIMIT:-64G}" \
+  "${scheduling[@]}" \
   --mtp-draft-tokens 2 \
   --no-mtp-adaptive-verification \
-  --scheduler-policy balanced \
   --host "${FLARE_HOST:-0.0.0.0}" \
   --port "${FLARE_PORT:-8075}" \
   "$@"

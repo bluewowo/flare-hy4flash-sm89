@@ -57,7 +57,8 @@
    - 将 `120,832 × 3,072`（`708 MiB` BF16）词表通过原生 `PreparedShardedEmbedding` 按列切分（TP2 `1536`/卡、TP4 `768`/卡）+ 轻量 `PreparedChunkedAllGather`，真实权重验证 **`torch.equal == True`（零误差）**，TP2 每卡立省 **`354 MiB`（+45K KV）**、TP4 每卡立省 **`531 MiB`（+130K KV）**，解码端 AllGather 开销 < 20 µs/轮（<0.1%）。
 2. **大专家 MoE 投机解码黄金法则（固定 `width=3`）**：
    - 512 专家 MoE 每增加 1 个验证宽度都会多激活 ~12–15 个冷专家，且自适应验证探针在长跑中偶发锁死到 `width=1` 导致掉速 40%；
-   - TP2 与 TP4 全并发实测一致证明：**`--mtp-draft-tokens 2 --no-mtp-adaptive-verification --scheduler-policy balanced`**（固定 `width=3`）为 1/2/4 并发全局最优，且可把导出图数从 71 张精简到 **36 张**，解锁 10 分钟级 `--autotune-effort default`。
+   - 通用双卡和四卡启动脚本使用 `--scheduler-policy balanced`。[双卡紧凑图档](TP2_COMPACT_MOE.md)使用 `--scheduler-policy throughput`。两者都设置 `--mtp-draft-tokens 2 --no-mtp-adaptive-verification`。评估时同时记录每轮耗时、每轮有效 token 数和固定任务的端到端速度。
+
 
 ---
 

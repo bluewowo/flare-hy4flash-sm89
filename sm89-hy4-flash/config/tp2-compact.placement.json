@@ -1,0 +1,5 @@
+[
+  {"allocation":"device-41","size_mib":42288,"host_ranges_mib":[[0,354],[41390,41426]]},
+  {"allocation":"device-27","size_mib":48,"host_ranges_mib":[[0,48]]},
+  {"allocation":"device-28","size_mib":96,"host_ranges_mib":[[0,96]]}
+]
