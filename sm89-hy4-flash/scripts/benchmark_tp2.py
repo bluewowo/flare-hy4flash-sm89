@@ -73,10 +73,14 @@ def main():
     parser.add_argument("--base-url", default="http://127.0.0.1:8075")
     parser.add_argument("--decode", action="store_true", help="Run the 20-task suite")
     parser.add_argument("--prefill", type=int, nargs="+", metavar="TOKENS")
-    parser.add_argument("--check-compact", action="store_true", help="Require the measured TP2 geometry")
+    checks = parser.add_mutually_exclusive_group()
+    checks.add_argument("--check-vision-prefetch", dest="expected", action="store_const",
+                        const=(559360, 4096, 4), help="Require the 559,360-token TP2 profile")
+    checks.add_argument("--check-compact", dest="expected", action="store_const",
+                        const=(456960, 4096, 4), help="Require the 456,960-token TP2 profile")
     args = parser.parse_args()
-    if not (args.decode or args.prefill or args.check_compact):
-        parser.error("select --decode, --prefill or --check-compact")
+    if not (args.decode or args.prefill or args.expected):
+        parser.error("select --decode, --prefill, --check-vision-prefetch or --check-compact")
     base = args.base_url.rstrip("/")
     with urllib.request.urlopen(base + "/v1/models", timeout=10) as resp:
         model = json.load(resp)["data"][0]
@@ -85,8 +89,8 @@ def main():
     shape = window, config["prefill_chunk_size"], config["max_concurrency"]
     emit(kind="model", model=model["id"], window=window, chunk=shape[1], concurrency=shape[2],
          sampling=config.get("sampling_defaults"))
-    if args.check_compact and shape != (456960, 4096, 4):
-        parser.error(f"expected (456960, 4096, 4), received {shape}")
+    if args.expected and shape != args.expected:
+        parser.error(f"expected {args.expected}, received {shape}")
     if args.decode:
         decode(base, model["id"])
     if args.prefill:

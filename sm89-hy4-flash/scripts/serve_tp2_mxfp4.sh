@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Part 1: Serve Hy4-Flash SM89 MXFP4 on 2x RTX 4090 48G (TP2) using Flare v0.7.3
 #
-# Use --compact-moe after CORE only with the matched engine, placement and core.
+# Use --vision-prefetch or --compact-moe after CORE only with the matched engine, placement and core.
 # Usage:
 #   export WORK_DIR=/path/to/flare-hy4-work
 #   export CUDA_VISIBLE_DEVICES=0,1
@@ -10,20 +10,38 @@
 
 set -euo pipefail
 
-CORE="${1:?Usage: serve_tp2_mxfp4.sh CORE [--compact-moe] [--check] [extra flare args...]}"
+CORE="${1:?Usage: serve_tp2_mxfp4.sh CORE [--vision-prefetch | --compact-moe] [--check] [extra flare args...]}"
 shift
 
 WORK_DIR="${WORK_DIR:?Set WORK_DIR to your setup_env.sh workspace}"
 profile=standard
-if [[ ${1:-} == --compact-moe ]]; then
-  profile=compact
-  shift
-fi
+case ${1:-} in
+  --vision-prefetch)
+    profile=vision-prefetch
+    FLARE_BIN="${FLARE_BIN:-$WORK_DIR/vision-prefetch/flare}"
+    placement=82ed6d4634bc122588edbeda1f5ab2c43be1134e24448777394102fe462d46cc
+    manifest=f9c74e51d5a9af2c36410f16dda07a6c645150c56c681165330fef48c3df3ec8
+    shift ;;
+  --compact-moe)
+    profile=compact
+    FLARE_BIN="${FLARE_BIN:-$WORK_DIR/compact/flare}"
+    placement=254563e15f53db6f457eb7eea628f700741bd4312f5ae30ee924f13d4cbc8e66
+    manifest=d4c2f4be29f8d9991d95841fe9bc60bddce3158bbccdd489160818d9d3d871dc
+    shift ;;
+esac
 check=false
 if [[ ${1:-} == --check ]]; then
   check=true
   shift
 fi
+
+for arg in "$@"; do
+  case $arg in
+    --vision-prefetch|--compact-moe|--check)
+      echo "Select at most one profile immediately after CORE, then optionally --check" >&2
+      exit 2 ;;
+  esac
+done
 
 verify_digest() {
   local actual
@@ -34,8 +52,7 @@ verify_digest() {
   fi
 }
 
-if [[ $profile == compact ]]; then
-  FLARE_BIN="${FLARE_BIN:-$WORK_DIR/compact/flare}"
+if [[ $profile != standard ]]; then
   FLARE_BIN=$(realpath -e -- "$FLARE_BIN")
   # The executable resolves its placement relative to its physical path.
   verify_digest "$FLARE_BIN" c48311334f3193c3d17fb2c0b6b5b04764f372e67551b37720169614b3e06251 engine
@@ -43,8 +60,8 @@ if [[ $profile == compact ]]; then
     echo "The compact executable must be named flare beside flare.placement.json" >&2
     exit 1
   }
-  verify_digest "$FLARE_BIN.placement.json" 254563e15f53db6f457eb7eea628f700741bd4312f5ae30ee924f13d4cbc8e66 placement
-  verify_digest "$CORE" d4c2f4be29f8d9991d95841fe9bc60bddce3158bbccdd489160818d9d3d871dc manifest
+  verify_digest "$FLARE_BIN.placement.json" "$placement" placement
+  verify_digest "$CORE" "$manifest" manifest
   scheduling=(--scheduler-policy throughput --memory-limit=-1110M)
 else
   FLARE_BIN="${FLARE_BIN:-$WORK_DIR/flare}"
@@ -60,7 +77,7 @@ export CUDA_DEVICE_MAX_CONNECTIONS=32
 export NCCL_P2P_LEVEL="${NCCL_P2P_LEVEL:-SYS}"
 export HF_HUB_OFFLINE=1
 
-if [[ $check == true || $profile == compact ]]; then
+if [[ $check == true || $profile != standard ]]; then
   [[ -x $FLARE_BIN && -s $CORE && -r $CONFIG && -r $TRUST_STORE ]] || {
     echo "Check the engine, core, configuration and trust store paths" >&2
     exit 1

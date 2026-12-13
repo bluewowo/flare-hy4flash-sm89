@@ -13,7 +13,7 @@
 
 - **Part 1 — 双卡 2× RTX 4090 48G（TP2 MXFP4 高精度混合量化）**：[完整复现教程 → `sm89-hy4-flash/docs/PART1_TP2_MXFP4.md`](sm89-hy4-flash/docs/PART1_TP2_MXFP4.md)
   - 41 层 MoE 路由专家转为 OCP **MXFP4**（`E2M1 + UE8M0 K/32`，`cos ≈ 0.9937`，16/16 专家零跳过全算）；Attention / 共享专家 / DFly2 / Engram 保持 MXFP8/BF16；
-  - [紧凑图与 MoE 专用部署档](sm89-hy4-flash/docs/TP2_COMPACT_MOE.md)在配套引擎和核心上实测 **456,960 tokens 共享窗口**，每卡预留 1,110 MiB。单路 20 题合计 **153.68 tok/s**，456,834 tokens 单路检索首字耗时 **57.35 秒**。
+  - [视觉权重预取正式档](sm89-hy4-flash/docs/TP2_COMPACT_MOE.md)实测 **559,360 tokens 共享窗口**，比 456,960 的常驻档增加 **22.4%**。单路 20 题合计 **153.91 tok/s**，单次 559,029 tokens 检索首字耗时 **70.20 秒**。使用此档需要配套引擎、映射和签名核心。
   - 通用导出档使用 **2 张 RTX 4090 48G + ≥192 GiB 主机 RAM**，支持完整 `16384` 高清识图、~**383K–405K** 纯显存 KV + 64 GiB 内存前缀缓存、**4 并发 382 tokens/s**。
 - **Part 2 — 四卡 4× RTX 4090 48G（TP4 原生 FP8 / MXFP8 路线）**：[完整复现教程 → `sm89-hy4-flash/docs/PART2_TP4_FP8.md`](sm89-hy4-flash/docs/PART2_TP4_FP8.md)
   - 彻底放弃 4-bit 量化，全部 41 层 512 专家保留 **MXFP8**（`E4M3 + UE8M0 K/32`，`cos = 0.99961–0.99970`），通过自研 Roofline 分治 **W8A16 BF16-TC Triton MoE**（`sm89_fp8_moe.py`）在无 SM120 块缩放指令的 4090 上跑出满血性能；
