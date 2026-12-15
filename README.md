@@ -89,8 +89,8 @@ flare-hy4flash-sm89/
 ## 快速开始（4 步从零复现）
 
 ### 0. 硬件与系统前提
-- **GPU**：2× RTX 4090 48G（Part 1）或 4× 同 PCIe Switch RTX 4090 48G（Part 2），**须开启 P2P**（消费卡建议使用支持 P2P 的开源驱动模块）。
-- **主机内存**：建议 **≥ 192 GiB RAM**（60.9 GiB 常驻 Engram 表 + 56–64 GiB 主机前缀缓存 + 导出缓冲）。
+- **GPU**：2× RTX 4090 48G（Part 1）或 4× RTX 4090 48G（Part 2，优先同 PCIe Switch；非同 Switch 仍可完整受益于 VMM 600K+ KV 与持久化 DSA Prefill 提速），**须开启 P2P**（消费卡建议使用支持 P2P 的开源驱动模块）。
+- **主机内存**：建议 **≥ 192 GiB RAM**（60.9 GiB 常驻 Engram 表 + 56–64 GiB 主机前缀缓存）；**128 GiB RAM 也可稳定运行**，启动时设置 `PREFIX_CACHE_MEMORY=16G`（或 `24G`）即可（TP4 `fast-vision-600k` VMM 映射 4 卡合计仅多占 `1.65 GiB` RAM）。
 - **磁盘空间**：原始官方 FP8 权重 ~287 GB；转换后检查点 ~143 GB（MXFP4）或 ~210 GB（MXFP8）；导出后的核心 ~90 GB（TP2）或 ~170 GB（TP4）。
 - **基础软件**：Linux x86_64、CUDA Toolkit 12.8+ / 13.x、Rust 1.94+、`cmake`、`nasm`、`protoc`、`liburing-dev`、`pkg-config`、Python 3.12 + PyTorch（cu128/cu132）+ `triton` + `maturin` + `safetensors` + `pillow` + `tokenizers` + `protobuf`。
 
@@ -131,17 +131,38 @@ bash sm89-hy4-flash/scripts/setup_env.sh
   bash sm89-hy4-flash/scripts/serve_tp2_mxfp4.sh \
     "$WORK_DIR/cores/models/Hy4-flash-SM89-MXFP4/<exported-core-dir>/model.safetensors"
   ```
-- **Part 2（4× RTX 4090 48G TP4 FP8）**：
+- **Part 2（4× RTX 4090 48G TP4 FP8 · 含 Stage 2 通用自复现优化）**：
   ```bash
   export WORK_DIR=/data/flare-hy4-work
   export CKPT=/data/models/Hy4-flash-SM89-FP8
-  export CUDA_VISIBLE_DEVICES=0,1,2,3   # 务必选择同 PCIe Switch 的 4 张卡
-  # 可选：PREFILL_CHUNK=8192（默认，556K KV / 9,834 t/s）或 PREFILL_CHUNK=4096（~650K KV）
+  export CUDA_VISIBLE_DEVICES=0,1,2,3   # 优先选择同 PCIe Switch 的 4 张卡
   bash sm89-hy4-flash/scripts/export_tp4_fp8.sh
 
-  bash sm89-hy4-flash/scripts/serve_tp4_fp8.sh \
-    "$WORK_DIR/cores/models/Hy4-flash-SM89-FP8/<exported-core-dir>/model.safetensors"
+  RAW_CORE="$WORK_DIR/cores/models/Hy4-flash-SM89-FP8/<exported-core-dir>/model.safetensors"
+
+  # （可选，强烈推荐）开启 Stage 2：补丁引擎 + 自动生成 VMM 607K 映射 + 离线持久化 DSA & speculative1x3 重叠
+  git apply sm89-hy4-flash/patches/helios-tp4-reuse-and-rank-placement.patch
+  cargo build --release --bin flare --manifest-path flare-cli/Cargo.toml
+  cp target/release/flare "$WORK_DIR/flare-tp4-opt"
+
+  python3 sm89-hy4-flash/scripts/generate_tp4_placement.py \
+    --core "$RAW_CORE" --profile fast-vision-600k \
+    -o "$WORK_DIR/flare-tp4-opt.placement.json"
+
+  python3 sm89-hy4-flash/scripts/optimize_tp4_core.py \
+    --core "$RAW_CORE" --out "$(dirname "$RAW_CORE")-opt" \
+    --signing-key "$WORK_DIR/development-signing-key.pem" \
+    --flashinfer "$WORK_DIR/src/flashinfer"
+
+  # 用 --custom-profile 启动（128 GiB RAM 机器请设 PREFIX_CACHE_MEMORY=16G）
+  FLARE_BIN="$WORK_DIR/flare-tp4-opt" PREFIX_CACHE_MEMORY=64G \
+    bash sm89-hy4-flash/scripts/serve_tp4_fp8.sh \
+      "$(dirname "$RAW_CORE")-opt/model.safetensors" --custom-profile
+
+  # 就绪后执行 14 桶（128..8192）长材料前缀复用预热
+  python3 sm89-hy4-flash/scripts/warm_tp4_8192.py
   ```
+  > 详细原理、三档 VMM 映射、参考摘要校验及 128 GiB RAM / 跨 Switch 注意事项见 [`sm89-hy4-flash/docs/PART2_TP4_FP8.md`](sm89-hy4-flash/docs/PART2_TP4_FP8.md)。
 
 ### 4. 一键功能与性能验收
 ```bash
