@@ -1,25 +1,40 @@
 #!/usr/bin/env bash
 # Part 2: Serve Hy4-Flash SM89 FP8 on 4x RTX 4090 48G (TP4) using Flare v0.7.3
 #
-# Use --fast-vision-600k, --fast-vision, or --max-kv after CORE only with the matched
-# optimized engine (built with helios-tp4-reuse-and-rank-placement.patch), placement
-# map, and signed core.
+# Modes (optional first flag immediately after CORE):
+#   (none)              : Generic standard mode (balanced scheduler, no placement digest gate).
+#   --custom-profile    : Self-built engine (with helios-tp4-reuse-and-rank-placement.patch) +
+#                         self-generated <executable>.placement.json + throughput scheduler.
+#                         Does NOT require reference 165 build SHA-256 digests.
+#   --fast-vision-600k  : Reference 607,232-KV profile (strict SHA-256 verification).
+#   --fast-vision       : Reference 597,760-KV profile (strict SHA-256 verification).
+#   --max-kv            : Reference 706,304-KV profile (strict SHA-256 verification).
+#
+# Memory note:
+#   Engram tables occupy ~60.9 GiB host RAM. On 128 GiB RAM machines, set:
+#     PREFIX_CACHE_MEMORY=16G  (or 24G) instead of the default 64G!
 #
 # Usage:
 #   export WORK_DIR=/path/to/flare-hy4-work
 #   export CUDA_VISIBLE_DEVICES=0,1,2,3
 #   bash sm89-hy4-flash/scripts/serve_tp4_fp8.sh \
 #     "$WORK_DIR/cores/models/Hy4-flash-SM89-FP8/<exported-core>/model.safetensors" \
-#     [--fast-vision-600k | --fast-vision | --max-kv] [--check] [extra flare args...]
+#     [--custom-profile | --fast-vision-600k | --fast-vision | --max-kv] [--check] [extra flare args...]
 
 set -euo pipefail
 
-CORE="${1:?Usage: serve_tp4_fp8.sh CORE [--fast-vision-600k | --fast-vision | --max-kv] [--check] [extra flare args...]}"
+CORE="${1:?Usage: serve_tp4_fp8.sh CORE [--custom-profile | --fast-vision-600k | --fast-vision | --max-kv] [--check] [extra flare args...]}"
 shift
 
 WORK_DIR="${WORK_DIR:?Set WORK_DIR to your setup_env.sh workspace}"
+PREFIX_MEM="${PREFIX_CACHE_MEMORY:-${HOST_PREFIX_CACHE_LIMIT:-64G}}"
+
 profile=standard
 case ${1:-} in
+  --custom-profile)
+    profile=custom
+    FLARE_BIN="${FLARE_BIN:-$WORK_DIR/flare}"
+    shift ;;
   --fast-vision-600k)
     profile=fast-vision-600k
     FLARE_BIN="${FLARE_BIN:-$WORK_DIR/tp4-fp8-opt/flare-hy4-tp4}"
@@ -48,7 +63,7 @@ fi
 
 for arg in "$@"; do
   case $arg in
-    --fast-vision-600k|--fast-vision|--max-kv|--check)
+    --custom-profile|--fast-vision-600k|--fast-vision|--max-kv|--check)
       echo "Select at most one profile immediately after CORE, then optionally --check" >&2
       exit 2 ;;
   esac
@@ -63,15 +78,45 @@ verify_digest() {
   fi
 }
 
-if [[ $profile != standard ]]; then
+validate_placement_json() {
+  python3 - "$1" << 'PY'
+import json, sys
+path = sys.argv[1]
+plans = json.load(open(path))
+assert isinstance(plans, list) and len(plans) > 0, "placement must be a non-empty JSON list"
+for p in plans:
+    assert "allocation" in p and "size_mib" in p and "host_ranges_mib" in p
+    cursor = 0
+    for start, end in p["host_ranges_mib"]:
+        assert cursor <= start < end <= p["size_mib"] and start % 2 == 0 and end % 2 == 0, (
+            f"invalid 2 MiB-aligned range [{start}, {end}] in {p['allocation']}"
+        )
+        cursor = end
+PY
+}
+
+if [[ $profile == custom ]]; then
+  FLARE_BIN=$(realpath -e -- "$FLARE_BIN")
+  PLACE_FILE="${FLARE_BIN%.*}.placement.json"
+  # Rust Path::with_extension replaces extension if present, else appends .placement.json
+  if [[ $(basename -- "$FLARE_BIN") != *.* ]]; then
+    PLACE_FILE="${FLARE_BIN}.placement.json"
+  fi
+  if [[ -r "$PLACE_FILE" ]]; then
+    validate_placement_json "$PLACE_FILE"
+  else
+    echo "Warning: placement file not found at $PLACE_FILE (continuing without VMM host placement)" >&2
+  fi
+  scheduling=(--scheduler-policy "${HY4_SCHEDULER:-throughput}" --prefix-cache-memory "$PREFIX_MEM")
+elif [[ $profile != standard ]]; then
   FLARE_BIN=$(realpath -e -- "$FLARE_BIN")
   verify_digest "$FLARE_BIN" 982427e0c0b0aac6e7a7cbd42e5003cb384658648f7c6c8f5f3cf744fbc68707 engine
   verify_digest "$FLARE_BIN.placement.json" "$placement" placement
   verify_digest "$CORE" "$manifest" manifest
-  scheduling=(--scheduler-policy throughput --host-prefix-cache-limit "${HOST_PREFIX_CACHE_LIMIT:-64G}")
+  scheduling=(--scheduler-policy throughput --prefix-cache-memory "$PREFIX_MEM")
 else
   FLARE_BIN="${FLARE_BIN:-$WORK_DIR/flare}"
-  scheduling=(--scheduler-policy balanced --host-prefix-cache-limit "${HOST_PREFIX_CACHE_LIMIT:-64G}")
+  scheduling=(--scheduler-policy balanced --prefix-cache-memory "$PREFIX_MEM")
 fi
 
 CONFIG="${CONFIG:-$WORK_DIR/ignition.toml}"
@@ -105,7 +150,8 @@ PY
 )"
 
 if [[ $check == true ]]; then
-  printf 'TP4 FP8 %s profile, engine %s, core %s\n' "$profile" "$FLARE_BIN" "$CORE"
+  printf 'TP4 FP8 %s profile, engine %s, core %s, prefix_cache_memory %s\n' \
+    "$profile" "$FLARE_BIN" "$CORE" "$PREFIX_MEM"
   exec "$FLARE_BIN" --version
 fi
 

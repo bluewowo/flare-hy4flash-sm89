@@ -72,7 +72,9 @@ flare-hy4flash-sm89/
     │   ├── prepare_tp2_kernels.py                # 提取双卡专用投影与索引内核源码
     │   ├── serve_tp2_mxfp4.sh                    # Part 1 (2×4090) 服务启动脚本
     │   ├── export_tp4_fp8.sh                     # Part 2 (4×4090) 导出脚本
-    │   ├── serve_tp4_fp8.sh                      # Part 2 (4×4090) 服务启动脚本（含 --fast-vision-600k/--fast-vision/--max-kv）
+    │   ├── generate_tp4_placement.py             # 自动解析任意自导出 TP4 核心并生成专属 VMM placement.json
+    │   ├── optimize_tp4_core.py                  # 自复现离线优化器（本地编译持久化 DSA + speculative1x3 重叠 + 本地重签）
+    │   ├── serve_tp4_fp8.sh                      # Part 2 (4×4090) 启动脚本（支持 --custom-profile 自编译引擎与三档参考预设）
     │   ├── warm_tp4_8192.py                      # TP4 FP8 14 桶（128..8192）长材料前缀复用预热脚本
     │   └── verify_deployment.py                  # 全功能 + 1/2/4 并发 + 长文 NIAH 自动化验收脚本
     └── docs/

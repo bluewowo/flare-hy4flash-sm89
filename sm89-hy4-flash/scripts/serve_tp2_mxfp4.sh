@@ -65,7 +65,7 @@ if [[ $profile != standard ]]; then
   scheduling=(--scheduler-policy throughput --memory-limit=-1110M)
 else
   FLARE_BIN="${FLARE_BIN:-$WORK_DIR/flare}"
-  scheduling=(--scheduler-policy balanced --host-prefix-cache-limit "${HOST_PREFIX_CACHE_LIMIT:-64G}")
+  scheduling=(--scheduler-policy balanced --prefix-cache-memory "${PREFIX_CACHE_MEMORY:-${HOST_PREFIX_CACHE_LIMIT:-64G}}")
 fi
 CONFIG="${CONFIG:-$WORK_DIR/ignition.toml}"
 PUBLISHER="${PUBLISHER:-$WORK_DIR/development-publisher.json}"
