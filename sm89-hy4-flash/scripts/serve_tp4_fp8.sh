@@ -1,19 +1,79 @@
 #!/usr/bin/env bash
 # Part 2: Serve Hy4-Flash SM89 FP8 on 4x RTX 4090 48G (TP4) using Flare v0.7.3
 #
+# Use --fast-vision-600k, --fast-vision, or --max-kv after CORE only with the matched
+# optimized engine (built with helios-tp4-reuse-and-rank-placement.patch), placement
+# map, and signed core.
+#
 # Usage:
 #   export WORK_DIR=/path/to/flare-hy4-work
 #   export CUDA_VISIBLE_DEVICES=0,1,2,3
 #   bash sm89-hy4-flash/scripts/serve_tp4_fp8.sh \
-#     "$WORK_DIR/cores/models/Hy4-flash-SM89-FP8/<exported-core>/model.safetensors"
+#     "$WORK_DIR/cores/models/Hy4-flash-SM89-FP8/<exported-core>/model.safetensors" \
+#     [--fast-vision-600k | --fast-vision | --max-kv] [--check] [extra flare args...]
 
 set -euo pipefail
 
-CORE="${1:?Usage: serve_tp4_fp8.sh <core/model.safetensors> [extra flare args...]}"
+CORE="${1:?Usage: serve_tp4_fp8.sh CORE [--fast-vision-600k | --fast-vision | --max-kv] [--check] [extra flare args...]}"
 shift
 
 WORK_DIR="${WORK_DIR:?Set WORK_DIR to your setup_env.sh workspace}"
-FLARE_BIN="${FLARE_BIN:-$WORK_DIR/flare}"
+profile=standard
+case ${1:-} in
+  --fast-vision-600k)
+    profile=fast-vision-600k
+    FLARE_BIN="${FLARE_BIN:-$WORK_DIR/tp4-fp8-opt/flare-hy4-tp4}"
+    placement=2b6b9b501a47211d9cb12269752b3cb66f3f6084b3b091911218ea71de727659
+    manifest=6b42e9493aea2e16ae0d8b51af6fa9c7f8a2ccc3fac492063f832b9b4e098657
+    shift ;;
+  --fast-vision)
+    profile=fast-vision
+    FLARE_BIN="${FLARE_BIN:-$WORK_DIR/tp4-fp8-opt/flare-hy4-tp4}"
+    placement=d793554ae248bf20e70d0a5f19da963e42c8758738c11365913a99b67c7699a0
+    manifest=6b42e9493aea2e16ae0d8b51af6fa9c7f8a2ccc3fac492063f832b9b4e098657
+    shift ;;
+  --max-kv)
+    profile=max-kv
+    FLARE_BIN="${FLARE_BIN:-$WORK_DIR/tp4-fp8-opt/flare-hy4-tp4}"
+    placement=588985acd47ab0bd2f2770f08b9a9c3c46d8095faf1dde1df9a93834ce43b64c
+    manifest=6b42e9493aea2e16ae0d8b51af6fa9c7f8a2ccc3fac492063f832b9b4e098657
+    shift ;;
+esac
+
+check=false
+if [[ ${1:-} == --check ]]; then
+  check=true
+  shift
+fi
+
+for arg in "$@"; do
+  case $arg in
+    --fast-vision-600k|--fast-vision|--max-kv|--check)
+      echo "Select at most one profile immediately after CORE, then optionally --check" >&2
+      exit 2 ;;
+  esac
+done
+
+verify_digest() {
+  local actual
+  actual=$(sha256sum < "$1")
+  if [[ ${actual%% *} != "$2" ]]; then
+    echo "Unexpected $3 digest for $1" >&2
+    exit 1
+  fi
+}
+
+if [[ $profile != standard ]]; then
+  FLARE_BIN=$(realpath -e -- "$FLARE_BIN")
+  verify_digest "$FLARE_BIN" 982427e0c0b0aac6e7a7cbd42e5003cb384658648f7c6c8f5f3cf744fbc68707 engine
+  verify_digest "$FLARE_BIN.placement.json" "$placement" placement
+  verify_digest "$CORE" "$manifest" manifest
+  scheduling=(--scheduler-policy throughput --host-prefix-cache-limit "${HOST_PREFIX_CACHE_LIMIT:-64G}")
+else
+  FLARE_BIN="${FLARE_BIN:-$WORK_DIR/flare}"
+  scheduling=(--scheduler-policy balanced --host-prefix-cache-limit "${HOST_PREFIX_CACHE_LIMIT:-64G}")
+fi
+
 CONFIG="${CONFIG:-$WORK_DIR/ignition.toml}"
 PUBLISHER="${PUBLISHER:-$WORK_DIR/development-publisher.json}"
 TRUST_STORE="${TRUST_STORE:-$WORK_DIR/trust.toml}"
@@ -27,6 +87,13 @@ export B12X_PCIE_DMA_FP8=i6_ring
 export B12X_ONESHOT_HIER4X2_QUANT=0
 export HF_HUB_OFFLINE=1
 
+if [[ $check == true || $profile != standard ]]; then
+  [[ -x $FLARE_BIN && -s $CORE && -r $CONFIG && -r $TRUST_STORE ]] || {
+    echo "Check the engine, core, configuration and trust store paths" >&2
+    exit 1
+  }
+fi
+
 FINGERPRINT="$(python3 - "$PUBLISHER" << 'PY'
 import base64, hashlib, json, sys
 profile = json.load(open(sys.argv[1]))
@@ -36,6 +103,11 @@ raw = bytes(key) if isinstance(key, list) else base64.b64decode(key)
 print(hashlib.sha256(raw).hexdigest())
 PY
 )"
+
+if [[ $check == true ]]; then
+  printf 'TP4 FP8 %s profile, engine %s, core %s\n' "$profile" "$FLARE_BIN" "$CORE"
+  exec "$FLARE_BIN" --version
+fi
 
 ulimit -Sn 65536
 
@@ -49,10 +121,9 @@ exec "$FLARE_BIN" run "$CORE" \
   --bypass-performance-check \
   --embedding-table-storage ram \
   --kv-cache-limit memory \
-  --host-prefix-cache-limit "${HOST_PREFIX_CACHE_LIMIT:-64G}" \
+  "${scheduling[@]}" \
   --mtp-draft-tokens 2 \
   --no-mtp-adaptive-verification \
-  --scheduler-policy balanced \
   --host "${FLARE_HOST:-0.0.0.0}" \
   --port "${FLARE_PORT:-8075}" \
   "$@"

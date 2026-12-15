@@ -15,9 +15,9 @@
   - 41 层 MoE 路由专家转为 OCP **MXFP4**（`E2M1 + UE8M0 K/32`，`cos ≈ 0.9937`，16/16 专家零跳过全算）；Attention / 共享专家 / DFly2 / Engram 保持 MXFP8/BF16；
   - [视觉权重预取正式档](sm89-hy4-flash/docs/TP2_COMPACT_MOE.md)实测 **559,360 tokens 共享窗口**，比 456,960 的常驻档增加 **22.4%**。单路 20 题合计 **153.91 tok/s**，单次 559,029 tokens 检索首字耗时 **70.20 秒**。使用此档需要配套引擎、映射和签名核心。
   - 通用导出档使用 **2 张 RTX 4090 48G + ≥192 GiB 主机 RAM**，支持完整 `16384` 高清识图、~**383K–405K** 纯显存 KV + 64 GiB 内存前缀缓存、**4 并发 382 tokens/s**。
-- **Part 2 — 四卡 4× RTX 4090 48G（TP4 原生 FP8 / MXFP8 路线）**：[完整复现教程 → `sm89-hy4-flash/docs/PART2_TP4_FP8.md`](sm89-hy4-flash/docs/PART2_TP4_FP8.md)
-  - 彻底放弃 4-bit 量化，全部 41 层 512 专家保留 **MXFP8**（`E4M3 + UE8M0 K/32`，`cos = 0.99961–0.99970`），通过自研 Roofline 分治 **W8A16 BF16-TC Triton MoE**（`sm89_fp8_moe.py`）在无 SM120 块缩放指令的 4090 上跑出满血性能；
-  - 需要 **4 张同 PCIe Switch 的 RTX 4090 48G + ≥192 GiB 主机 RAM**，**4 并发 444 tokens/s**，Prefill 逼近 **10,000 tokens/s**，提供 **`556K`（`chunk=8192` 极速档）** 与 **`~650K`（`chunk=4096` 超长上下文档）** 双档可选。
+- **Part 2 — 四卡 4× RTX 4090 48G（TP4 原生 FP8 / MXFP8 路线）**：[完整复现与 2026-12-15 深度优化教程 → `sm89-hy4-flash/docs/PART2_TP4_FP8.md`](sm89-hy4-flash/docs/PART2_TP4_FP8.md)
+  - 彻底放弃 4-bit 量化，全部 41 层 512 专家保留 **MXFP8**（`E4M3 + UE8M0 K/32`，`cos = 0.99992–1.00000`），通过自研 Roofline 分治 **W8A16 BF16-TC Triton MoE**（`sm89_fp8_moe.py`）在无 SM120 块缩放指令的 4090 上跑出满血性能；
+  - **2026-12-15 生产定档（`chunk=8192` + Rank 感知 VMM + 持久化 DSA 索引 + `speculative1x3` 图内重叠 + 长材料尾部换题复用）**：在 4× RTX 4090 48G（同 PCIe Switch、无 PRL 预留）上实测 **`607,232` GPU KV tokens**（`+56 GiB` 主机内存前缀缓存）、**Prefill `10,026–10,584 tok/s`**（`512K` 达 `9,187 tok/s`、`603.6K` 贴上限达 `8,877 tok/s`）、**单路 Decode `160.8–213.2 tok/s` / 4 并发 `425.6 tok/s`**、130K 长材料换题复用 **`12.26s → 0.80s`**、双图 `1024×1024` 识图 **`~1.0s`**（另提供 `597,760` KV / `0.5s` 极速视觉档与 `706,304` KV 极限容量档）。
 - **底层原理与 SM89 移植调优手册**：[深度技术文档 → `sm89-hy4-flash/docs/SM89_ARCHITECTURE_AND_TUNING.md`](sm89-hy4-flash/docs/SM89_ARCHITECTURE_AND_TUNING.md)
 
 ---
@@ -28,17 +28,17 @@
 
 表内成绩均在完整保留 **`16384` patch（`2048×2048` px）高清识图**、**60.9 GiB 主机 RAM Engram**、**固定 `width=3` MTP 投机解码**、**16/16 路由专家零跳过** 条件下实测获得：
 
-| 指标 | **Part 1: 2× RTX 4090 48G (TP2 MXFP4)** | **Part 2: 4× RTX 4090 48G (TP4 FP8, `chunk=8192`)** | **Part 2: 4× RTX 4090 48G (TP4 FP8, `chunk=4096`)** |
+| 指标 | **Part 1: 2× RTX 4090 48G (TP2 MXFP4)** | **Part 2: 4× RTX 4090 48G (TP4 FP8 `8192` 生产优化档)** | **Part 2: 4× RTX 4090 48G (TP4 FP8 `8192` 通用导出档)** |
 |---|---:|---:|---:|
-| **路由专家精度** | OCP MXFP4 (`cos ≈ 0.9937`) | MXFP8 E4M3 (`cos ≈ 0.99965`) | MXFP8 E4M3 (`cos ≈ 0.99965`) |
+| **路由专家精度** | OCP MXFP4 (`cos ≈ 0.9937`) | MXFP8 E4M3 (`cos ≥ 0.99992`) | MXFP8 E4M3 (`cos ≈ 0.99965`) |
 | **Flare `v0.7.3` 自动栈裁剪** | `1024 B → 96 B` | `1024 B → 64 B` | `1024 B → 64 B` |
-| **GPU KV 池（满显存）** | **~405,000 tokens**（留 620M 仍达 `383,488`） | **`556,032 tokens`** (+56 GiB RAM) | **~648,000+ tokens** (+56 GiB RAM) |
-| **1 并发 Decode** | **138 tokens/s** | **165 tokens/s** | **165 tokens/s** |
-| **2 并发 Decode（总吞吐）** | **230 tokens/s** | **273 tokens/s** | **273 tokens/s** |
-| **4 并发 Decode（总吞吐）** | **382 tokens/s** | **444 tokens/s** | **444 tokens/s** |
-| **100K / 200K Prefill** | 7,969 / 7,689 tokens/s | **9,834 / 9,534 tokens/s** | ~9,200–9,400 tokens/s |
-| **极限拉满 NIAH 实测** | 380K (99.2%): 7,481 / 124 tokens/s，100% 命中 | **544K (97.9%): 8,811 / 160 tokens/s，100% 命中** | — |
-| **思维链 / 工具调用 / `1024×1024` 识图** | 全通过（识图 383 ms） | **全通过（识图 364 ms）** | 全通过 |
+| **GPU KV 池（满显存）** | **~405,000 tokens**（留 620M 仍达 `383,488`） | **`607,232 tokens`**（可选 `597,760` / `706,304` + 56 GiB RAM） | **`556,032 tokens`** (+56 GiB RAM) |
+| **1 并发 Decode** | **138 tokens/s** | **160.8（中文木构）/ 187.3（短文）/ 213.2（思考算术）tokens/s** | **165 tokens/s** |
+| **2 并发 Decode（总吞吐）** | **230 tokens/s** | **310.7 tokens/s** | **273 tokens/s** |
+| **4 并发 Decode（总吞吐）** | **382 tokens/s** | **425.6 tokens/s** | **444 tokens/s** |
+| **12K–220K Prefill** | 7,969 / 7,689 tokens/s | **10,026 – 10,584 tokens/s**（持久化 DSA `grid[1]=16`） | 9,834 / 9,534 tokens/s |
+| **极限拉满长文实测** | 380K (99.2%): 7,481 / 124 tokens/s | **512K: 9,187 / 174.3 tok/s；603.6K (99.4%): 8,877 tok/s 零报错** | 544K (97.9%): 8,811 / 160 tokens/s |
+| **长材料换题复用 / 双图 `1024²` 识图** | 识图 383 ms | **130K 换题 `12.26s → 0.80s`（15.3×） / 双图 `0.99–1.07s`（`fast598` `0.48–0.56s`）** | 识图 364 ms |
 
 ---
 
@@ -49,11 +49,16 @@ flare-hy4flash-sm89/
 ├── helios/                                       # 官方 Flare v0.7.3 + 4 项 Hy4-Flash Rust 运行时补丁
 ├── flare-cli/                                    # Flare CLI 入口（编译产出生效的 `flare` 二进制）
 └── sm89-hy4-flash/
-    ├── config/ignition.example.toml              # 通用 Ignition/Flare 路径配置模板
+    ├── config/
+    │   ├── ignition.example.toml                 # 通用 Ignition/Flare 路径配置模板
+    │   ├── tp4-fp8-fast-vision-600k.placement.json # TP4 FP8 生产默认 VMM 映射（607,232 KV, ~1.0s 双图）
+    │   ├── tp4-fp8-fast-vision.placement.json    # TP4 FP8 极速视觉 VMM 映射（597,760 KV, ~0.5s 双图）
+    │   └── tp4-fp8-max-kv.placement.json         # TP4 FP8 极限容量 VMM 映射（706,304 KV）
     ├── patches/
     │   ├── ignition-exporter-3627402-ad102.patch # 导出器（ignition/heliopause）AD102 (0x2684) 补丁
     │   ├── flashinfer-sm89-hy4.patch             # 1.81x 融合 dsa_indexer + SM89 MXFP8 反重排补丁
-    │   └── hyperflare-recipes-sm89-hy4.patch     # Hy4-Flash 配方 + 分片词表 + 48G 调优钩子 + engram.handle
+    │   ├── hyperflare-recipes-sm89-hy4.patch     # Hy4-Flash 配方 + 分片词表 + 48G 调优钩子 + engram.handle
+    │   └── helios-tp4-reuse-and-rank-placement.patch # Rank 感知 VMM 映射 + 尾部换题前缀复用 + 匿名 Engram 加载
     ├── kernels/
     │   ├── dense_mla_sm89.py                     # 4.56x Split-K SWA MLA Triton 内核 (cos >= 0.999997)
     │   └── sm89_fp8_moe.py                       # 11.63x Roofline W8A16 BF16-TC Triton MoE (cos = 0.999997)
@@ -67,7 +72,8 @@ flare-hy4flash-sm89/
     │   ├── prepare_tp2_kernels.py                # 提取双卡专用投影与索引内核源码
     │   ├── serve_tp2_mxfp4.sh                    # Part 1 (2×4090) 服务启动脚本
     │   ├── export_tp4_fp8.sh                     # Part 2 (4×4090) 导出脚本
-    │   ├── serve_tp4_fp8.sh                      # Part 2 (4×4090) 服务启动脚本
+    │   ├── serve_tp4_fp8.sh                      # Part 2 (4×4090) 服务启动脚本（含 --fast-vision-600k/--fast-vision/--max-kv）
+    │   ├── warm_tp4_8192.py                      # TP4 FP8 14 桶（128..8192）长材料前缀复用预热脚本
     │   └── verify_deployment.py                  # 全功能 + 1/2/4 并发 + 长文 NIAH 自动化验收脚本
     └── docs/
         ├── TP2_COMPACT_MOE.md                    # 紧凑图部署、内存布局和性能复核

@@ -1,118 +1,166 @@
-# Part 2：四卡 4× RTX 4090 48G（TP4 FP8）完整部署与调优指南
+# Part 2：四卡 4× RTX 4090 48G（TP4 FP8 `chunk=8192`）完整部署与深度优化指南
 
-本方案在 **4 张同 PCIe Switch 的 RTX 4090 48G（192 GiB VRAM）** 上彻底告别 4-bit 量化，将全部 41 层 512 专家保留为 **MXFP8（`E4M3 + UE8M0 K/32`，`cos = 0.99961–0.99970`）**，并借助自研 Roofline 分治 **W8A16 BF16-TC Triton MoE (`sm89_fp8_moe.py`)** 在 SM89 上实现 **4 并发 403.2 tok/s E2E / 444.3 tok/s 硬件解码**、**近 10,000 tok/s Prefill** 与 **`556K`–`~650K` 超长上下文 KV 池**（完整保留 `16384` 高清识图）。
+本方案在 **4 张同 PCIe Switch 的 RTX 4090 48G（192 GiB VRAM）** 上彻底告别 4-bit 量化，将全部 41 层 512 专家保留为 **MXFP8（`E4M3 + UE8M0 K/32`，与原版权重逐层余弦 `0.99992–1.00000`）**，通过自研 Roofline 分治 **W8A16 BF16-TC Triton MoE (`sm89_fp8_moe.py`)** 叠加 **2026-12-15 深度优化包**（Rank 感知 CUDA VMM 映射 + 持久化 DSA 稀疏索引 + `speculative1x3` 图内并行重叠 + 长材料尾部换题前缀复用 + 匿名 Engram 加载 + 14 桶自动预热），在不做额外显存预留的专用 4 卡拓扑下实现：
+
+- **GPU 共享 KV 池**：**`607,232` tokens**（`2,372` 页 · `19.1 GiB` · `240` 个共享快照槽 + `56 GiB` Host 前缀缓存，另有 `597,760` 极速视觉档与 `706,304` 极限容量档可选）；
+- **Prefill 吞吐**：`12K–220K` 稳定 **`10,026–10,584 tok/s`**（5/5 NIAH 命中），`512K` **`9,187 tok/s`**，`603.6K`（99.4% 贴上限）**`8,877 tok/s`** 零报错；
+- **Decode 吞吐**：单路中文木构 1,024 tokens 中位 **`160.76 tok/s`**（`11.38 ms/rd`，3/3 SHA-256 逐位一致），深度思考算术 **`213.2 tok/s`**，短文单路 **`187.3 tok/s`**，2 并发 **`310.7 tok/s`**，4 并发 **`425.6 tok/s`**；
+- **长材料尾部换题复用**：`42K` 首字 `3.79s → 0.751s`，`130K` 首字 **`12.26s → 0.801s`**（**15.3× 提速**，改前文正确失效）；
+- **双图 `1024×1024` 高清视觉**：默认 `fast-vision-600k` 档 **`0.99–1.07s`**（命中前缀缓存 **`0.143s`**），`fast-vision`（`597,760` KV）档 **`0.48–0.56s`**，完整保留 `16384` patch 能力。
 
 ---
 
 ## 1. 为什么四卡 FP8 比双卡 MXFP4 既更准又更快？
 
-一个非常关键的显存带宽几何巧合：
+一个关键的显存带宽几何巧合：
 - **TP2 MXFP4**：每卡专家中间维 `I_local = 768`，每权重 `0.5 B` → 单专家体积 `768 × 1536 × 3 × 0.5 ≈ 1.74 MiB`；
 - **TP4 MXFP8**：每卡专家中间维 `I_local = 384`（减半），每权重 `1.0 B`（翻倍） → 单专家体积 `384 × 1536 × 3 × 1.0 ≈ 1.74 MiB`！
 
-**每卡每个 token 读出的活跃专家字节数完全相同**，但 4 卡同时把 Attention、稠密层和分片词表（`708 → 177 MiB/卡`）再次减半、总算力翻倍，因此在 SM89 上做到：**精度升回全 FP8 + 上下文冲到 556K–650K + Decode 反而比 TP2 再快 ~16%–20%！**
+每卡每个 token 读取的活跃专家字节数相同，但 4 卡将 Attention、稠密层和分片词表（`708 → 177 MiB/卡`）再次减半、总算力与显存带宽翻倍，因此做到：**全 FP8 路由精度 + `607K` GPU KV + Prefill 破万 + Decode 更快**。
 
 ---
 
-## 2. 硬件拓扑铁律（必须同 PCIe Switch！）
+## 2. 2026-12-15 深度优化点位详解（7 项实装优化）
+
+| # | 优化点位 | 改动位置与机理 | 实测收益 |
+|---|---|---|---|
+| **1** | **导出层省显存组合** | `export_tp4_fp8.sh` 开启 `--online-mxfp8` + `HY4_SHARDED_EMBEDDING=1` + `--mtp-only --mtp-draft-tokens 2 --no-mtp-adaptive-verification`（36 张 CUDA Graph，ELF64 栈裁剪 `1024 B → 64 B`） | 无 VMM 映射时 `chunk=8192` 即达 **`552,960` KV**（相对早期 `1319` 基线 `473,088` 提升 `+79,872`） |
+| **2** | **Rank 感知 CUDA VMM 显存映射** | [`helios-tp4-reuse-and-rank-placement.patch`](../patches/helios-tp4-reuse-and-rank-placement.patch) 在 `helios/src/runtime_core/mod.rs` 扩展 `rank: Option<usize>` 字段，支持不同 rank 独立命名（TP4 实测 Rank 0/1/3 主权重块为 `device-38`，Rank 2 为 `device-39`），通过 CUDA VMM 保持 Graph 虚拟地址不变，把冷/低频区段映到 NUMA 0 主机物理内存 | 保持 64 MiB 硬安全余量（实测空余 `92–100 MiB/卡`）前提下，提供三档映射：`fast-vision`（`356 MiB/卡` → `597,760` KV）、**`fast-vision-600k`（`422 MiB/卡` → `607,232` KV）**、`max-kv`（`1,208 MiB/卡` → `706,304` KV） |
+| **3** | **Prefill DSA 稀疏索引持久化内核** | 核验原始 `_sm89_contiguous_logits_tiled_q_kernel` 的 `.text` 字节与参考 cubin 一致后，离线将 4 卡全部 11 张预填充图（`prefill128..prefill8192`）共 `7,200` 处/卡内核调用替换为持久化版本并将 `grid[1]` 收拢为 `16`（与 TP2 持久化索引内核同源） | `12K–220K` Prefill 从 `9,030–9,330 tok/s` 跃升至 **`10,026–10,584 tok/s`**，5/5 NIAH 100% 命中；`512K` `9,187 tok/s`，`603.6K` `8,877 tok/s` |
+| **4** | **`speculative1x3` 图内并行重叠** | 复用未占用 `device-21`（1,116 MiB）空闲槽位，为每卡 `speculative1x3` 注入 **41 组共享专家与路由分支重叠** + **15 处无冲突 Attention Gate 重叠** + **41 组 MoE Router+TopK 与 `down_proj` 重叠**，在汇合点前保持严格依赖 | `wood 1024` 单路 Decode 达 **`160.76 tok/s`**（`11.38 ms/rd`，3/3 SHA-256 逐位一致），`high` 思考算术 **`213.2 tok/s`**，2 并发 **`310.7 tok/s`**，4 并发 **`425.6 tok/s`** |
+| **5** | **长材料尾部换题前缀复用** | [`helios-tp4-reuse-and-rank-placement.patch`](../patches/helios-tp4-reuse-and-rank-placement.patch) 在 `helios/src/scheduler/checkpoints.rs` 新增 `reusable_chunk_end()`：对带消息边界纯文本，末段剩余 `≥ max(32768, 4×chunk)` 时在末尾问题前保存完整 `8,192` 整数倍分块快照（至少留尾 `1,024` tokens） | `42K` 换题首字 `3.79s → 0.751s`（命中 `32,782` tok）；`130K` 换题首字 **`12.26s → 0.801s`**（命中 `114,702` tok，**15.3× 提速**）；修改前文自动失效重算 |
+| **6** | **匿名 Engram 映射与 16 并发加载** | [`helios-tp4-reuse-and-rank-placement.patch`](../patches/helios-tp4-reuse-and-rank-placement.patch) 在 `helios/src/engram/reader.rs` 将 Linux 60.9 GiB Engram 表改为 2 MiB 对齐 `MAP_PRIVATE \| MAP_ANONYMOUS` + `MADV_HUGEPAGE`，加载器由 `4×4 MiB` 升至 `16×8 MiB` | `Pss_Shmem` 从 `61 GiB` 降至 `0.58 GiB`，60.9 GiB Engram 读入仅 **`19.9s`** |
+| **7** | **14 桶 `128..8192` 启动自动预热** | [`warm_tp4_8192.py`](../scripts/warm_tp4_8192.py) 服务就绪后发送 14 档短请求覆盖 `prefill128..prefill8192` 分块桶，检测到活动请求立即让路 | 全量预热 `14/14` 仅耗时 **`5.38s`**，完成调度器代价建模并激活前缀复用路径 |
+
+### VMM 映射三档对比（每卡卸载区间均 2 MiB 对齐，保留 `64 MiB` 硬安全余量）
+
+| 档位 | 配置文件 | 每卡卸载到主机 RAM 的区间 | 每卡卸载量 | **GPU KV 容量** | 快照槽 | 实测空余显存 | 双图 `1024²` 视觉 |
+|---|---|---|---:|---:|---:|---:|---:|
+| 无 VMM 基线 | — | 无 | `0 MiB` | `552,960`（`2,160` 页） | `219` | `104 MiB` | `~0.4s` |
+| `--fast-vision` | [`tp4-fp8-fast-vision.placement.json`](../config/tp4-fp8-fast-vision.placement.json) | `embed [0,176)` + `pos_embed [40228,40264)` + `device-26 (48)` + `device-27 (96)` | `356 MiB` | `597,760`（`2,335` 页） | `236` | `98–100 MiB` | **`0.48–0.56s`** |
+| **`--fast-vision-600k`（生产推荐）** | [`tp4-fp8-fast-vision-600k.placement.json`](../config/tp4-fp8-fast-vision-600k.placement.json) | 上述 + `conv0_w + conv2_w`（合并 `[40228,40330)`）；27 层 ViT 块 100% 留显存 | `422 MiB` | **`607,232`（`2,372` 页 · `19.1 GiB`）** | **`240`** | **`92–94 MiB`** | **`0.99–1.07s`**（缓存命中 `0.143s`） |
+| `--max-kv` | [`tp4-fp8-max-kv.placement.json`](../config/tp4-fp8-max-kv.placement.json) | `embed [0,176)` + 全部视觉权重 `[40228,41116)` + `device-26/27` | `1,208 MiB` | **`706,304`（`2,759` 页 · `22.2 GiB`）** | **`279`** | `86 MiB` | `19.9s`（纯文本极限档） |
+
+> 注：以上偏移量对应 `ad102-tp4-202612150949` / `0949-opt` 导出核心的固定设备分配（Rank 0/1/3 为 `device-38` `41,126 MiB`，Rank 2 为 `device-39` `41,126 MiB`）。若你自行重新导出核心，请先检查每 rank 的权重块名称和张量偏移，再按需调整 `placement.json`。
+
+---
+
+## 3. 硬件拓扑铁律（必须同 PCIe Switch！）
 
 4 卡 TP4 对通信拓扑极度敏感，**切忌按序号盲选 `0,1,2,3`**！请先执行：
 ```bash
 nvidia-smi topo -m
 lspci -t
 ```
-务必选出**挂在同一颗 PCIe Switch（如单颗 PEX88096）下的 4 张卡**（例如某些 8 卡机上同板组是 `0,1,6,7` 而非 `0,1,2,3`）。导出与服务脚本统一遵循：
+务必选出**挂在同一颗 PCIe Switch（如单颗 PEX88096）下的 4 张卡**（例如 8 卡机上同板组常见为 `0,1,6,7`）。导出与服务脚本统一遵循：
 - `CUDA_VISIBLE_DEVICES=<物理4卡序号>`（如 `0,1,6,7`）；
 - Ignition / Flare 命令行参数固定传相对序号 `--gpus 0,1,2,3`。
 
 ---
 
-## 3. 双档位选择：`chunk=8192`（极速档） vs `chunk=4096`（~650K 超长文档）
+## 4. 完整复现与启动路径
 
-TP4 下每 `1 MiB/卡` 显存约折合 **`124.3` 个 KV tokens**。经精确逐项 MiB 对账，两种 `PREFILL_CHUNK` 取舍如下：
+### 4.1 路径 A：从公开权重从零导出（通用档）
 
-| 档位 | `PREFILL_CHUNK` | 单卡固定占用 | **GPU KV 池** | 100K–200K Prefill | **1 / 2 / 4 并发 Decode** |
-|---|---:|---:|---:|---:|---:|
-| **极速档（默认）** | **`8192`** | `42,890 MiB`（`Graph pool 1,354 MiB`） | **`556,032 tokens`** (+56 GiB RAM) | **9,834 / 9,534 tokens/s** | **165 / 273 / 444 tokens/s** |
-| **超长文档** | **`4096`** | `~42,146 MiB`（省 **`744 MiB/卡`**） | **`~648,000+ tokens`** (+56 GiB RAM) | ~9,200–9,400 tokens/s | **165 / 273 / 444 tokens/s（零损失！）** |
-
-> 两种档位均叠加了 `HY4_SHARDED_EMBEDDING=1`（`-531 MiB/卡`）与官方 `Flare v0.7.3` ELF64 自动栈裁剪（`stack 64 B`，`-175 MiB/卡`），且 **Decode 速度完全一致**。如果你主要需要 500K–640K 超长上下文，直接设 `PREFILL_CHUNK=4096` 导出即可！
-
----
-
-## 4. 完整复现步骤
-
-### 步骤 1：搭建环境并编译 `flare v0.7.3`
 ```bash
+# 1. 搭建环境并编译基础 flare v0.7.3
 export WORK_DIR=/data/flare-hy4-work
 bash sm89-hy4-flash/scripts/setup_env.sh
-```
 
-### 步骤 2：离线 GPU 转换权重（官方 FP8 → SM89 MXFP8）
-```bash
+# 2. （可选）对仓库 helios 应用 TP4 增强补丁并重新编译引擎
+git apply sm89-hy4-flash/patches/helios-tp4-reuse-and-rank-placement.patch
+cargo build --release --bin flare --manifest-path flare-cli/Cargo.toml
+
+# 3. 离线转换权重（官方 FP8 -> SM89 MXFP8）
 python sm89-hy4-flash/converters/convert_hy4_to_mxfp8.py \
   --src /data/models/Hy4-flash \
   --dst /data/models/Hy4-flash-SM89-FP8 \
   --device cuda:0
 
-# 如果之前已经转过 Part 1 的 MXFP4 检查点，可硬链接复用稠密层和 60.9G Engram 省时省空间：
-# python sm89-hy4-flash/converters/convert_hy4_to_mxfp8.py \
-#   --src /data/models/Hy4-flash \
-#   --dst /data/models/Hy4-flash-SM89-FP8 \
-#   --reuse-from /data/models/Hy4-flash-SM89-MXFP4
-```
-- 全 41 层 512 专家转换后最低余弦 **`0.999613`**、最高 **`0.999696`**，无 4-bit 量化损失；
-- 转换产物总大小约 **210 GB**（硬链接复用后增量仅 ~138 GB）。
-
-### 步骤 3：导出 TP4 FP8 原生核心（36 张 CUDA Graph）
-```bash
-export WORK_DIR=/data/flare-hy4-work
+# 4. 导出 TP4 FP8 原生核心（默认 PREFILL_CHUNK=8192，36 张图）
 export CKPT=/data/models/Hy4-flash-SM89-FP8
-export CUDA_VISIBLE_DEVICES=0,1,2,3   # 改为你实测的同 PCIe Switch 4 张卡！
-
-# 默认极速档（556K KV + 9,834 t/s Prefill）：
+export CUDA_VISIBLE_DEVICES=0,1,2,3   # 改为同 PCIe Switch 的 4 张卡
 bash sm89-hy4-flash/scripts/export_tp4_fp8.sh
 
-# 若需要 ~650K 超长上下文档：
-# PREFILL_CHUNK=4096 bash sm89-hy4-flash/scripts/export_tp4_fp8.sh
-```
-
-脚本已内置 2 项关键的 TP4 48G 导出防坑保护：
-1. **`TORCHINDUCTOR_MAX_AUTOTUNE_GEMM_BACKENDS=ATEN` + `CONV_BACKENDS=ATEN`**：导出主进程在每卡占 ~45.4 GiB 后，可彻底避免 TorchInductor 编译子进程对超大视觉/Prefill 辅助矩阵做 Triton 融合压测 OOM（`NoValidChoicesError`），同时**100% 保留 `b12x` 全部 685 组 / 3,334 次默认调优结果**；
-2. **显式 `unset PYTORCH_CUDA_ALLOC_CONF`**：严禁开启 `expandable_segments:True`（CUDA VMM 虚拟内存的 `CU_POINTER_ATTRIBUTE_CONTEXT` 为 `0x0`，会在最后一步 `flare_heliopause.export_capture` 校验失败）。
-
-### 步骤 4：启动官方 `Flare v0.7.3` 服务
-```bash
-export WORK_DIR=/data/flare-hy4-work
-export CUDA_VISIBLE_DEVICES=0,1,2,3
+# 5. 启动通用服务（默认 balanced，不强校验离线改写核心摘要）
 bash sm89-hy4-flash/scripts/serve_tp4_fp8.sh \
   "$WORK_DIR/cores/models/Hy4-flash-SM89-FP8/<exported-core-dir>/model.safetensors"
 ```
-启动日志确认关键指标：
-- `Prepare kernels: 11132 kernels · stack 64 B (max 64 B, recorded 1024 B)`
-- `Plan cache: per GPU: 42.50 GiB loaded · 4.37 GiB cache budget · 2172 KV pages`
-- `Allocate cache: 17.5 GiB · 556032 KV tokens`（`chunk=8192`）或 `~648,000+ KV tokens`（`chunk=4096`）
 
-### 步骤 5：运行验收脚本
+### 4.2 路径 B：使用配套优化引擎与签名核心（2026-12-15 生产定档）
+
+仓库提供配套显存映射、Helios 运行时补丁和 14 桶预热脚本，不分发编译产物、权重、签名核心或开发密钥。已有配套构件时，可用 `--fast-vision-600k` / `--fast-vision` / `--max-kv` 启动并在启动前做严格 SHA-256 核验：
+
+| 构件 | 实测 SHA-256 |
+|---|---|
+| 优化引擎 `flare-hy4-tp4`（`v0.7.3` + `helios-tp4-reuse-and-rank-placement.patch`） | `982427e0c0b0aac6e7a7cbd42e5003cb384658648f7c6c8f5f3cf744fbc68707` |
+| 优化核心清单 `model.safetensors`（`0949-opt`，含持久化 DSA + `speculative1x3` 重叠） | `6b42e9493aea2e16ae0d8b51af6fa9c7f8a2ccc3fac492063f832b9b4e098657` |
+| `tp4-fp8-fast-vision-600k.placement.json`（默认生产，`607,232` KV） | `2b6b9b501a47211d9cb12269752b3cb66f3f6084b3b091911218ea71de727659` |
+| `tp4-fp8-fast-vision.placement.json`（极速视觉，`597,760` KV） | `d793554ae248bf20e70d0a5f19da963e42c8758738c11365913a99b67c7699a0` |
+| `tp4-fp8-max-kv.placement.json`（极限容量，`706,304` KV） | `588985acd47ab0bd2f2770f08b9a9c3c46d8095faf1dde1df9a93834ce43b64c` |
+
 ```bash
-python sm89-hy4-flash/scripts/verify_deployment.py \
-  --base-url http://127.0.0.1:8075 \
-  --niah 100,200,380,540
+export WORK_DIR=/data/flare-hy4-work
+export CUDA_VISIBLE_DEVICES=0,1,2,3   # 同 PCIe Switch 4 卡
+export FLARE_BIN="$WORK_DIR/tp4-fp8-opt/flare-hy4-tp4"
+CORE="$WORK_DIR/cores/models/hy4-fp8-sm89/ad102-tp4-202612150949-opt/model.safetensors"
+
+# 映射文件需放在引擎同目录且命名为 <executable>.placement.json
+cp sm89-hy4-flash/config/tp4-fp8-fast-vision-600k.placement.json \
+   "$WORK_DIR/tp4-fp8-opt/flare-hy4-tp4.placement.json"
+
+# 预检（校验引擎/映射/核心摘要及版本）
+bash sm89-hy4-flash/scripts/serve_tp4_fp8.sh "$CORE" --fast-vision-600k --check
+
+# 正式启动（throughput 调度 + 固定 width=3 + 无 PRL 预留）
+bash sm89-hy4-flash/scripts/serve_tp4_fp8.sh "$CORE" --fast-vision-600k
+
+# 就绪后运行 14 桶（128..8192）前缀缓存预热
+python3 sm89-hy4-flash/scripts/warm_tp4_8192.py
 ```
+
+导出脚本已内置两项 48G 防坑保护：
+1. `TORCHINDUCTOR_MAX_AUTOTUNE_GEMM_BACKENDS=ATEN` + `CONV_BACKENDS=ATEN`：避免编译子进程对超大视觉/Prefill 辅助矩阵做 Triton 融合压测 OOM，同时 100% 保留 `b12x` 默认调优；
+2. 显式 `unset PYTORCH_CUDA_ALLOC_CONF`：严禁开启 `expandable_segments:True`，防止最后一步 `export_capture` 因 VMM 指针属性校验失败。
 
 ---
 
-## 5. 实测性能参考（4× RTX 4090 48G 同板 PEX88096，`chunk=8192`，`Flare v0.7.3`）
+## 5. 完整实测成绩（4× RTX 4090 48G 同板 PEX88096，`0949-opt`）
 
-| 测试项 | 实测数据 |
-|---|---|
-| `<think:opensource>` 思维链与算术 | 通过（`37×43 = 1591`，557 ms） |
-| `HyArgumentTags` 工具调用 | 通过（`get_weather`，339 ms） |
-| `RowNewline` 高清识图 | `64×64` 79 ms / `1024×1024` 364 ms，全通过 |
-| `1 并发 Decode` | **165 tokens/s** |
-| `2 并发 Decode（总吞吐）` | **273 tokens/s** |
-| `4 并发 Decode（总吞吐）` | **444 tokens/s** |
-| `108.8K` NIAH | **9,834 tokens/s Prefill（TTFT 11.07s）/ 179 tokens/s Decode / 命中** |
-| `217.6K` NIAH | **9,534 tokens/s Prefill（TTFT 22.82s）/ 192 tokens/s Decode / 命中** |
-| `413.4K` NIAH | **8,979 tokens/s Prefill（TTFT 46.04s）/ 185 tokens/s Decode / 命中** |
-| **`544,439 / 556,032`（97.9% 满 KV）极限压测** | **8,811 tokens/s Prefill（TTFT 61.79s）/ 160 tokens/s Decode / 100% NIAH / 零 OOM** |
+### 5.1 常规解码、思考与并发吞吐
+
+| 测试项 | 实测数据 | 备注 |
+|---|---|---|
+| 中文木构 1,024-tok 单路（3 次中位） | **`160.76 tok/s`**（`11.38 ms/rd`） | 3/3 输出 SHA-256 `35e75c07aa5f` 逐位一致 |
+| 深度思考算术（`high`，772 tok） | **`213.2 tok/s`**（TTFT `86 ms`） | 计算正确 |
+| 短文 256-tok 单路（`no_think`） | **`169.2 tok/s`** | `fast-vision-600k` 实测 |
+| 并发 Decode `C=1 / C=2 / C=4`（各 512 tok） | **`187.3 / 310.7 / 425.6 tok/s`** | 单路均速 `191.0 / 160.7 / 117.4 tok/s` |
+| 长材料尾部换题复用 `42K` | 冷读 `3.790s` → 换题 **`0.752s / 0.751s`** | 命中 `32,782` tok；改前文 `3.790s` 正确失效 |
+| 长材料尾部换题复用 `130K` | 冷读 `12.259s` → 换题 **`0.806s / 0.801s`** | 命中 `114,702` tok（**15.3×**）；改前文 `11.757s` 正确失效 |
+| 双图 `1024×1024` 识图（`fast-vision-600k`） | **`1.068s`（冷）/ `0.992s`（换序）/ `0.143s`（缓存命中）** | 2,154 prompt tok，红蓝顺序 100% 准确 |
+| 双图 `1024×1024` 识图（`fast-vision` `597K`） | **`0.562s` / `0.476s`** | 红蓝顺序 100% 准确 |
+
+### 5.2 NIAH 长上下文检索（12K–220K，5/5 命中）
+
+| 档位 | Prompt Tokens | Cached | TTFT | Prefill 速度 | 命中 |
+|---|---:|---:|---:|---:|---|
+| 12K | 13,354 | 0 | 1.33 s | **10,026.4 tok/s** | `True` |
+| 30K | 33,304 | 0 | 3.27 s | **10,189.8 tok/s** | `True` |
+| 60K | 66,554 | 14 | 6.42 s | **10,369.5 tok/s** | `True` |
+| 120K | 133,054 | 14 | 12.93 s | **10,293.1 tok/s** | `True` |
+| 220K | 220,454 | 14 | 21.97 s | **10,035.0 tok/s** | `True` |
+
+### 5.3 `fast-vision-600k` 连续流式压测（`32K → 603.6K`，99.4% 满窗，零卡顿）
+
+| 档位 | Prompt Tokens | TTFT | Prefill 速度 | Decode 速度 | 流式最大 token 间隔 |
+|---|---:|---:|---:|---:|---:|
+| 32K | 31,443 | 3.07 s | **10,251 tok/s** | **182.3 tok/s** | 13.4 ms |
+| 64K | 62,838 | 5.94 s | **10,584 tok/s** | **181.4 tok/s** | 13.8 ms |
+| 128K | 125,651 | 11.96 s | **10,505 tok/s** | **172.3 tok/s** | 14.6 ms |
+| 256K | 251,254 | 24.89 s | **10,093 tok/s** | **184.2 tok/s** | 14.8 ms |
+| 384K | 376,880 | 39.67 s | **9,500 tok/s** | **163.6 tok/s** | 15.4 ms |
+| 512K | 502,483 | 54.70 s | **9,187 tok/s** | **174.3 tok/s** | 15.8 ms |
+| 580K | 569,197 | 62.22 s | **~9,148 tok/s** | — | HTTP 200 |
+| **603.6K** | **603,560** | **67.99 s** | **~8,877 tok/s** | — | HTTP 200（GPU `49–52°C`，零降频） |
+
+> 局限与说明：离线核心改写（持久化 DSA cubin 替换与 `speculative1x3` 图重叠重签）不在公开一键导出脚本中分发；上述 `fast-vision-600k` 等预设仅适用于与表内 SHA-256 匹配的配套引擎与签名核心。匿名 Engram 映射在当前 Linux 内核下实测 `Pss_Shmem` 从 `61 GiB` 降至 `0.58 GiB`，`AnonHugePages` 仍为 `0 kB`，对推理吞吐无负面影响。

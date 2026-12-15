@@ -1,0 +1,358 @@
+--- a/helios/src/engram/reader.rs
++++ b/helios/src/engram/reader.rs
+@@ -28,8 +28,8 @@
+ const BLOCK: usize = 4096;
+ const CHUNK: usize = 64 << 10;
+ const DEPTH: usize = 128;
+-const LOAD_CHUNK: usize = 4 << 20;
+-const LOAD_READERS: usize = 4;
++const LOAD_CHUNK: usize = 8 << 20;
++const LOAD_READERS: usize = 16;
+ const PARALLEL_GATHER_MIN_ROWS: usize = 2048;
+ const MAX_GATHER_THREADS: usize = 16;
+ const PREFETCH_DISTANCE: usize = 8;
+@@ -226,11 +226,49 @@
+ struct ResidentMapping {
+     address: usize,
+     nbytes: usize,
++    raw_address: usize,
++    raw_nbytes: usize,
+ }
+ 
+ #[cfg(unix)]
+ impl ResidentMapping {
+     #[cfg(target_os = "linux")]
++    fn new_anonymous(nbytes: usize, thp: ThpAdvice) -> Result<Self> {
++        const HUGE: usize = 2 << 20;
++        let raw_nbytes = nbytes.saturating_add(HUGE);
++        let raw = unsafe {
++            libc::mmap(
++                std::ptr::null_mut(),
++                raw_nbytes,
++                libc::PROT_READ | libc::PROT_WRITE,
++                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
++                -1,
++                0,
++            )
++        };
++        if raw == libc::MAP_FAILED {
++            return Err(format!(
++                "map anonymous resident embedding table: {}",
++                std::io::Error::last_os_error()
++            )
++            .into());
++        }
++        let raw_address = raw as usize;
++        let address = (raw_address + HUGE - 1) & !(HUGE - 1);
++        let mapping = Self { address, nbytes, raw_address, raw_nbytes };
++        let advice = match thp {
++            ThpAdvice::NoHuge => Some(libc::MADV_NOHUGEPAGE),
++            ThpAdvice::Default | ThpAdvice::Huge => Some(libc::MADV_HUGEPAGE),
++        };
++        if let Some(advice) = advice {
++            unsafe {
++                libc::madvise(address as *mut libc::c_void, nbytes, advice);
++            }
++        }
++        Ok(mapping)
++    }
++
++    #[cfg(target_os = "linux")]
+     fn open_readonly_view(file: &File) -> std::io::Result<File> {
+         File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))
+     }
+@@ -290,7 +328,7 @@
+             }
+             format!("map resident embedding table: {error}")
+         })?;
+-        let mapping = Self { address, nbytes };
++        let mapping = Self { address, nbytes, raw_address: address, raw_nbytes: nbytes };
+         #[cfg(target_os = "linux")]
+         if writable {
+             let advice = match thp {
+@@ -327,7 +365,7 @@
+ #[cfg(unix)]
+ impl Drop for ResidentMapping {
+     fn drop(&mut self) {
+-        unsafe { libc::munmap(self.address as *mut libc::c_void, self.nbytes) };
++        unsafe { libc::munmap(self.raw_address as *mut libc::c_void, self.raw_nbytes) };
+     }
+ }
+ 
+@@ -600,12 +638,15 @@
+             }
+             // The descriptor is newly created and owned exclusively until published.
+             let backing = unsafe { File::from_raw_fd(descriptor) };
++            #[cfg(not(target_os = "linux"))]
+             backing
+                 .set_len(extent as u64)
+                 .map_err(|e| format!("size resident embedding table: {e}"))?;
+             backing
+         };
+-        #[cfg(unix)]
++        #[cfg(target_os = "linux")]
++        let storage = ResidentMapping::new_anonymous(extent, thp)?;
++        #[cfg(all(unix, not(target_os = "linux")))]
+         let storage = ResidentMapping::new(&backing, extent, true, thp)?;
+         #[cfg(unix)]
+         let address = storage.address;
+--- a/helios/src/runtime_core/mod.rs
++++ b/helios/src/runtime_core/mod.rs
+@@ -958,6 +958,63 @@
+         Ok(())
+     }
+ 
++    /// An optional placement file beside the executable selects page-aligned ranges
++    /// in a fixed allocation. CUDA graphs retain their original virtual addresses.
++    fn host_placement(core: &Core, rank: usize) -> Result<std::collections::HashMap<String, Vec<(usize, usize, bool)>>> {
++        #[derive(serde::Deserialize)]
++        #[serde(deny_unknown_fields)]
++        struct Placement {
++            #[serde(default)]
++            rank: Option<usize>,
++            allocation: String,
++            size_mib: usize,
++            host_ranges_mib: Vec<[usize; 2]>,
++        }
++        let path = std::env::current_exe()
++            .map_err(|e| invalid(format!("locating placement file: {e}")))?
++            .with_extension("placement.json");
++        let bytes = match std::fs::read(path) {
++            Ok(bytes) => bytes,
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
++            Err(e) => return Err(invalid(format!("reading placement file: {e}"))),
++        };
++        let plans: Vec<Placement> = serde_json::from_slice(&bytes)
++            .map_err(|e| invalid(format!("invalid placement file: {e}")))?;
++        const MIB: usize = 1 << 20;
++        let mut result = std::collections::HashMap::new();
++        for plan in plans {
++            if let Some(target_rank) = plan.rank && target_rank != rank {
++                continue;
++            }
++            let size = plan.size_mib.checked_mul(MIB).ok_or_else(|| invalid("placement size overflow"))?;
++            if !core.allocations.iter().any(|a| a.name == plan.allocation
++                && matches!(a.memory, Memory::Device) && a.address.is_some()
++                && a.sizing.is_none() && a.nbytes == size)
++            {
++                return Err(invalid("placement does not match a fixed device allocation"));
++            }
++            let mut cursor = 0;
++            let mut parts = Vec::new();
++            for [start, end] in plan.host_ranges_mib {
++                if start < cursor || start >= end || end > plan.size_mib || start % 2 != 0 || end % 2 != 0 {
++                    return Err(invalid("expected sorted, disjoint 2 MiB aligned placement ranges"));
++                }
++                if cursor < start {
++                    parts.push((cursor * MIB, (start - cursor) * MIB, false));
++                }
++                parts.push((start * MIB, (end - start) * MIB, true));
++                cursor = end;
++            }
++            if cursor < plan.size_mib {
++                parts.push((cursor * MIB, (plan.size_mib - cursor) * MIB, false));
++            }
++            if result.insert(plan.allocation, parts).is_some() {
++                return Err(invalid("duplicate allocation placement"));
++            }
++        }
++        Ok(result)
++    }
++
+     /// Split `allocate()` into device-only allocation so mapped-host VMA preparation and
+     /// pre-faulting can overlap with device weight loading.
+     unsafe fn allocate_device(&mut self, core: &Core, phase: &Phase) -> Result<()> {
+@@ -966,6 +1023,7 @@
+         // Every CUDA resource is immediately retained by self for error cleanup.
+         unsafe {
+             driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
++            let placement = Self::host_placement(core, self.rank)?;
+             let footprint = core
+                 .allocations
+                 .iter()
+@@ -977,7 +1035,10 @@
+                             .is_some_and(|a| a.nbytes > 0)
+                 })
+                 .try_fold(0usize, |total, allocation| {
+-                    total.checked_add(allocation.nbytes)
++                    let device_bytes = placement.get(&allocation.name).map_or(allocation.nbytes, |parts| {
++                        parts.iter().filter(|p| !p.2).map(|p| p.1).sum()
++                    });
++                    total.checked_add(device_bytes)
+                 })
+                 .ok_or_else(|| invalid("core device footprint overflows address space"))?;
+             let free = self.available_memory()?;
+@@ -1011,62 +1072,68 @@
+                 }
+                 let mut base = 0;
+                 let size = allocation.nbytes + allocation.alignment - 1;
+-                let address = if let Some(address) = allocation.address {
+-                    match allocation.memory {
+-                        Memory::Device => {
+-                            let properties = AllocationProperties {
+-                                kind: 1,
+-                                handles: 0,
+-                                location: Location {
+-                                    kind: 1,
+-                                    device: self.device,
+-                                },
+-                                windows: null_mut(),
+-                                flags: [0; 8],
+-                            };
+-                            let mut physical = 0;
+-                            driver.check(
+-                                "cuMemCreate",
+-                                (driver.physical_create)(
+-                                    &mut physical,
+-                                    allocation.nbytes,
+-                                    &properties,
+-                                    0,
+-                                ),
+-                            )?;
+-                            let mapped = (driver.map)(address, allocation.nbytes, 0, physical, 0);
+-                            (driver.physical_release)(physical);
+-                            driver.check("cuMemMap", mapped)?;
+-                        }
+-                        Memory::MappedHost => unreachable!(),
+-                        // The owning rank maps peer storage and grants this rank access.
+-                        Memory::Peer => {}
+-                    }
+-                    address
+-                } else {
+-                    driver.check("cuMemAlloc_v2", (driver.allocate)(&mut base, size))?;
+-                    (base + allocation.alignment as u64 - 1) & !(allocation.alignment as u64 - 1)
+-                };
+-                self.allocations.insert(
+-                    allocation.name.clone(),
+-                    Storage {
+-                        base,
++                if let Some(address) = allocation.address
++                    && matches!(allocation.memory, Memory::Device)
++                {
++                    let default = [(0, allocation.nbytes, false)];
++                    let parts = placement.get(&allocation.name)
++                        .map_or(default.as_slice(), Vec::as_slice);
++                    let storage = self.allocations.entry(allocation.name.clone()).or_insert(Storage {
++                        base: 0,
+                         address,
+                         nbytes: allocation.nbytes,
+                         memory: allocation.memory,
+-                        fixed: allocation.address.is_some(),
+-                        mappings: if allocation.address.is_some()
+-                            && matches!(allocation.memory, Memory::Device)
+-                        {
+-                            vec![(address, allocation.nbytes)]
++                        fixed: true,
++                        mappings: Vec::new(),
++                    });
++                    for &(offset, length, host) in parts {
++                        let location = if host {
++                            let mut node = -1;
++                            driver.check("cuDeviceGetAttribute(HOST_NUMA_ID)",
++                                (driver.device_attribute)(&mut node, 134, self.device))?;
++                            if node < 0 {
++                                return Err(invalid("host NUMA node unavailable"));
++                            }
++                            eprintln!("Rank {} maps {} MiB of {} on NUMA node {node}",
++                                self.rank, length >> 20, allocation.name);
++                            Location { kind: 3, device: node }
+                         } else {
+-                            Vec::new()
+-                        },
+-                    },
+-                );
+-                if allocation.address.is_some() && matches!(allocation.memory, Memory::Device) {
++                            Location { kind: 1, device: self.device }
++                        };
++                        let properties = AllocationProperties {
++                            kind: 1, handles: 0, location, windows: null_mut(), flags: [0; 8],
++                        };
++                        let mut physical = 0;
++                        driver.check("cuMemCreate",
++                            (driver.physical_create)(&mut physical, length, &properties, 0))?;
++                        let start = address + offset as u64;
++                        let mapped = (driver.map)(start, length, 0, physical, 0);
++                        (driver.physical_release)(physical);
++                        driver.check("cuMemMap", mapped)?;
++                        storage.mappings.push((start, length));
++                    }
+                     self.grant_storage_access(&allocation.name)?;
++                } else {
++                    let address = if let Some(address) = allocation.address {
++                        // Peer mappings belong to the exporting rank.
++                        address
++                    } else {
++                        driver.check("cuMemAlloc_v2", (driver.allocate)(&mut base, size))?;
++                        (base + allocation.alignment as u64 - 1) & !(allocation.alignment as u64 - 1)
++                    };
++                    self.allocations.insert(
++                        allocation.name.clone(),
++                        Storage {
++                            base,
++                            address,
++                            nbytes: allocation.nbytes,
++                            memory: allocation.memory,
++                            fixed: allocation.address.is_some(),
++                            mappings: Vec::new(),
++                        },
++                    );
+                 }
++                let address = self.allocations[&allocation.name].address;
+                 if allocation
+                     .stored_bytes()
+                     .saturating_add(core.strided_destination_bytes(&allocation.name))
+--- a/helios/src/scheduler/checkpoints.rs
++++ b/helios/src/scheduler/checkpoints.rs
+@@ -126,6 +126,26 @@
+     })
+ }
+ 
++fn reusable_chunk_end(start: usize, previous: usize, anchor: usize, chunk: usize) -> Option<usize> {
++    // Leave room for a changed question, even when the anchor is near a chunk edge.
++    if chunk == 0 || anchor.saturating_sub(previous.max(start)) < 32768.max(chunk.saturating_mul(4)) {
++        return None;
++    }
++    let full_chunks = (anchor - start - (chunk / 8).max(1)) / chunk;
++    Some(start + full_chunks * chunk)
++}
++
++#[cfg(test)]
++#[test]
++fn long_text_prefix_cut() {
++    assert_eq!(reusable_chunk_end(0, 1, 131000, 8192), Some(122880));
++    assert_eq!(reusable_chunk_end(0, 1, 131073, 8192), Some(122880));
++    assert_eq!(reusable_chunk_end(0, 129000, 131073, 8192), None);
++    assert_eq!(reusable_chunk_end(122880, 1, 131073, 8192), None);
++    assert_eq!(reusable_chunk_end(0, 1, 8192, 0), None);
++    assert_eq!(reusable_chunk_end(0, 1, 8192, 8192), None);
++}
++
+ impl LiveRequest {
+     pub(super) fn checkpoint_anchor(&self) -> usize {
+         self.message_boundaries
+@@ -801,6 +821,25 @@
+         if start < request.prompt_tokens && request.prompt_tokens != anchor {
+             candidates.push((request.prompt_tokens, RetentionRole::Endpoint));
+         }
++        // Retain one full prefill chunk boundary before a long text suffix.
++        // Existing message cuts have priority. The same cost and snapshot
++        // checks below apply to this optional capture.
++        if !request.prompt_logprobs
++            && !request.message_boundaries.is_empty()
++            && request.image_slot.is_none()
++            && request.conditioned_windows.is_empty()
++            && request.prefill_spans.is_empty()
++        {
++            if let Some(chunk) = catalog.last().map(|entry| entry.capacity) {
++                let previous = request.message_boundaries.iter().rev().copied()
++                    .find(|&end| end < raw_anchor).unwrap_or(0);
++                if let Some(end) = reusable_chunk_end(start, previous, raw_anchor, chunk) {
++                    if request.checkpoint_endpoint_eligible(end) {
++                        candidates.push((end, RetentionRole::Message));
++                    }
++                }
++            }
++        }
+         // The interval between accepted cuts is shared by every candidate inside it.
+         let mut between: Option<((usize, usize), Option<u64>)> = None;
+         for (endpoint, role) in candidates {

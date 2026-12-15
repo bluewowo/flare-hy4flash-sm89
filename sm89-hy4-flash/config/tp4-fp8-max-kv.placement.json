@@ -1,0 +1,8 @@
+[
+  {"rank": 0, "allocation": "device-38", "size_mib": 41126, "host_ranges_mib": [[0, 176], [40228, 41116]]},
+  {"rank": 1, "allocation": "device-38", "size_mib": 41126, "host_ranges_mib": [[0, 176], [40228, 41116]]},
+  {"rank": 2, "allocation": "device-39", "size_mib": 41126, "host_ranges_mib": [[0, 176], [40228, 41116]]},
+  {"rank": 3, "allocation": "device-38", "size_mib": 41126, "host_ranges_mib": [[0, 176], [40228, 41116]]},
+  {"allocation": "device-26", "size_mib": 48, "host_ranges_mib": [[0, 48]]},
+  {"allocation": "device-27", "size_mib": 96, "host_ranges_mib": [[0, 96]]}
+]
