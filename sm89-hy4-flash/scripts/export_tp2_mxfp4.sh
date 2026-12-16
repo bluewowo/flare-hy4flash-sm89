@@ -39,6 +39,10 @@ export B12X_W4A16_SMALL_M_HOST_BARRIER_RESET=0
 export HY4_SHARDED_EMBEDDING="${HY4_SHARDED_EMBEDDING:-1}"
 export HY4_TUNING_HEADROOM_MB="${HY4_TUNING_HEADROOM_MB:-0}"
 
+# SM89 V2 FP8 Dense Prefill (unleashes 660 TFLOPS FP8 on unlocked RTX 4090; set =0 to disable)
+export SM89_PREFILL_FP8_DENSE="${SM89_PREFILL_FP8_DENSE:-1}"
+export SM89_PREFILL_FP8_DENSE_MODE="${SM89_PREFILL_FP8_DENSE_MODE:-hybrid}"
+
 # NOTE: Never set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True during ignition export!
 unset PYTORCH_CUDA_ALLOC_CONF || true
 

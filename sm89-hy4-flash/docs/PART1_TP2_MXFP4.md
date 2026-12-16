@@ -1,5 +1,7 @@
 # Part 1：双卡 2× RTX 4090 48G（TP2 MXFP4）完整部署与调优指南
 
+> **2026-12-16 V2 算力释放更新**：`export_tp2_mxfp4.sh` 现已默认集成 **`SM89_PREFILL_FP8_DENSE=1`（Hybrid FP8 Dense V2）**，通过 1-pass 向量化行量化 + `cuBLASLt FP8 (use_fast_accum=True)`（`K≥3072, N≥1536`）+ Triton K=128 FP8（`K<3072`）+ `mutates_args` 零泄漏图池复用，充分释放 RTX 4090（特别是 `gpu-unlock-ada` 解锁 660 TFLOPS FP8）稠密预填充算力：在 TP2 MXFP4 上实测 **16K–100K Prefill 稳破 `10,023–10,140 tok/s`（+16%–18%），200K 达 `9,680 tok/s`**，完整原理与基准见 [SM89_UNLOCK_660TF_TUNING.md](SM89_UNLOCK_660TF_TUNING.md)。
+
 > 本文介绍从公开权重导出的通用档。已有配套引擎和签名核心时，参阅[视觉权重预取与常驻部署指南](TP2_COMPACT_MOE.md)。预取档保留 16,384 patch 视觉图，实测共享窗口 559,360 tokens，预填充块上限 4,096，单路 20 题合计 153.91 tok/s。通用导出不会自动生成这套显存布局。
 
 通用档将 **Tencent Hy4-Flash** 全部 42 层主干权重完整装入 **2 张 RTX 4090 48G（96 GiB VRAM）**，60.9 GiB Engram 表常驻主机内存，实现 **16/16 路由专家零跳过全算**、完整 **`16384` patch（`2048×2048` px）高清识图**、**383K–405K 纯显存 KV + 56–64 GiB 内存前缀缓存**，以及 **4 并发 381.9 tok/s 硬件解码**。

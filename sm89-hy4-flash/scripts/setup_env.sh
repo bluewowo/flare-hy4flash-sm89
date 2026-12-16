@@ -87,8 +87,10 @@ fi
 git -C "$REC_SRC" fetch --all
 git -C "$REC_SRC" checkout --force 0defd0d
 git -C "$REC_SRC" apply "$PACK_DIR/patches/hyperflare-recipes-sm89-hy4.patch"
+git -C "$REC_SRC" apply "$PACK_DIR/patches/hyperflare-recipes-sm89-v2-fp8-unlock.patch"
 cp -f "$PACK_DIR/kernels/dense_mla_sm89.py" "$REC_SRC/hyperflare_recipes/components/dense_mla_sm89.py"
 cp -f "$PACK_DIR/kernels/sm89_fp8_moe.py" "$REC_SRC/hyperflare_recipes/components/sm89_fp8_moe.py"
+cp -f "$PACK_DIR/kernels/sm89_prefill_fp8_dense.py" "$REC_SRC/hyperflare_recipes/components/sm89_prefill_fp8_dense.py"
 "$PYTHON_BIN" -m pip install --no-build-isolation --no-deps -e "$REC_SRC"
 
 echo "=== [5/5] Generate ignition.toml and local development publisher key ==="

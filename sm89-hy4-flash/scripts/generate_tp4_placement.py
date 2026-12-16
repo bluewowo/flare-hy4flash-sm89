@@ -200,7 +200,7 @@ def generate_placement(
     include_vision_buffers: bool = True,
     proto_dir: Path | None = None,
 ) -> list[dict]:
-    if profile not in ("fast-vision-600k", "fast-vision", "max-kv"):
+    if profile not in ("v2-dma", "fast-vision-600k", "fast-vision", "max-kv"):
         raise ValueError(f"Unsupported profile: {profile}")
 
     c, rt = load_proto_modules(proto_dir)
@@ -311,9 +311,9 @@ def main():
     parser.add_argument("--core", required=True, type=Path, help="Path to exported TP4 core model.safetensors")
     parser.add_argument(
         "--profile",
-        default="fast-vision-600k",
-        choices=("fast-vision-600k", "fast-vision", "max-kv"),
-        help="VMM offload profile (default: fast-vision-600k)",
+        default="v2-dma",
+        choices=("v2-dma", "fast-vision-600k", "fast-vision", "max-kv"),
+        help="VMM offload profile (v2-dma: full ~890 MiB vision offload for 661K KV with 27-block DMA prefetch; fast-vision-600k / fast-vision / max-kv)",
     )
     parser.add_argument("-o", "--output", type=Path, help="Write JSON to this path (default: stdout)")
     parser.add_argument("--no-vision-buffers", action="store_true", help="Do not offload 48/96 MiB vision scratch buffers")

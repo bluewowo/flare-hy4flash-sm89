@@ -42,6 +42,12 @@ export HY4_TUNING_HEADROOM_MB="${HY4_TUNING_HEADROOM_MB:-0}"
 export TORCHINDUCTOR_MAX_AUTOTUNE_GEMM_BACKENDS=ATEN
 export TORCHINDUCTOR_MAX_AUTOTUNE_CONV_BACKENDS=ATEN
 
+# SM89 V2 Unlocked 660 TFLOPS FP8: Dense Hybrid FP8 V2 + In-place K=128 W8A8 NoAtomic MoE
+# (Set =0 to revert to legacy W8A16 BF16 prefill path; use an isolated forwards/ cache when toggling!)
+export SM89_PREFILL_FP8_DENSE="${SM89_PREFILL_FP8_DENSE:-1}"
+export SM89_PREFILL_FP8_DENSE_MODE="${SM89_PREFILL_FP8_DENSE_MODE:-hybrid}"
+export SM89_PREFILL_FP8_MOE="${SM89_PREFILL_FP8_MOE:-1}"
+
 # NOTE: Never set PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True during ignition export!
 unset PYTORCH_CUDA_ALLOC_CONF || true
 

@@ -1,6 +1,11 @@
 # Part 2：四卡 4× RTX 4090 48G（TP4 FP8 `chunk=8192`）完整部署与深度优化指南
 
-本方案在 **4 张同 PCIe Switch 的 RTX 4090 48G（192 GiB VRAM）** 上彻底告别 4-bit 量化，将全部 41 层 512 专家保留为 **MXFP8（`E4M3 + UE8M0 K/32`，与原版权重逐层余弦 `0.99992–1.00000`）**，通过自研 Roofline 分治 **W8A16 BF16-TC Triton MoE (`sm89_fp8_moe.py`)** 叠加 **2026-12-15 深度优化包**（Rank 感知 CUDA VMM 映射 + 持久化 DSA 稀疏索引 + `speculative1x3` 图内并行重叠 + 长材料尾部换题前缀复用 + 匿名 Engram 加载 + 14 桶自动预热），在不做额外显存预留的专用 4 卡拓扑下实现：
+> **2026-12-16 V2 ULTIMATE 重大升级**（已全面合入 `export_tp4_fp8.sh`、`optimize_tp4_core.py`、`generate_tp4_placement.py --profile v2-dma`）：
+> 1. **原地同字节 `MXFP8 K/32 → K=128 FP8 + FP32 Scale` 重排 + W8A8 NoAtomic MoE（`SM89_PREFILL_FP8_MOE=1`）**：0 额外权重显存，`M=8192` 单层 MoE 提速 **2.03×**（`5.04 → 2.48 ms/L`，41 层每 8K chunk 省 `105 ms`），全量叠加 Dense Hybrid FP8 V2（`SM89_PREFILL_FP8_DENSE=1`），**实测 Prefill 峰值冲至 `13,301.5 tok/s`（+27.9%），220K `12,412 tok/s`，291K 仍达 `12,207 tok/s`**；
+> 2. **27-block 视觉双缓冲 DMA 预取 + 全量 `890 MiB` 视觉主机映射（`--profile v2-dma`）**：**GPU KV 上下文反超跃升至 `661,504` tokens（较旧版 `607K` 多 +54.3K）**，同时 **6 张 `1024×1024` 多图识图仅 `2.60s`（`0.43s/图`，较无预取提速 5.57×）**；
+> 3. **Decode 保持顶尖**：单路 **`192.8–205.0 tok/s`**（`speculative1x3 11.46 ms/rd`），130K 尾部换题复用 **`9.81s → 0.75s`**。详见 [SM89_UNLOCK_660TF_TUNING.md](SM89_UNLOCK_660TF_TUNING.md)。
+
+本方案在 **4 张同 PCIe Switch 的 RTX 4090 48G（192 GiB VRAM）** 上彻底告别 4-bit 量化，将全部 41 层 512 专家保留为 **FP8（默认 V2 原地 `K=128 FP32 Scale` / 兼容原版 `MXFP8 K/32`）**，通过自研 Triton MoE (`sm89_fp8_moe.py`) + Hybrid FP8 Dense (`sm89_prefill_fp8_dense.py`) 叠加全套 Stage-2 离线优化包，实现：
 
 - **GPU 共享 KV 池**：**`607,232` tokens**（`2,372` 页 · `19.1 GiB` · `240` 个共享快照槽 + `56 GiB` Host 前缀缓存，另有 `597,760` 极速视觉档与 `706,304` 极限容量档可选）；
 - **Prefill 吞吐**：`12K–220K` 稳定 **`10,026–10,584 tok/s`**（5/5 NIAH 命中），`512K` **`9,187 tok/s`**，`603.6K`（99.4% 贴上限）**`8,877 tok/s`** 零报错；

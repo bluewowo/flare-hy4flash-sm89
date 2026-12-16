@@ -1,0 +1,108 @@
+--- a/hyperflare_recipes/components/linear.py
++++ b/hyperflare_recipes/components/linear.py
+@@ -14,6 +14,7 @@
+ from b12x.preparation import PreparationSession, PreparedCall
+ 
+ from hyperflare_recipes.components import sm103_projection
++from hyperflare_recipes.components import sm89_prefill_fp8_dense as sm89_fp8_dense
+ from ignition.preparation.examples import declaration_tensor
+ from hyperflare_recipes.fixtures import bf16_gemv as bf16_fixtures
+ from hyperflare_recipes.fixtures import blockscaled_gemm as gemm_fixtures
+@@ -181,6 +182,7 @@
+         self.weight = weight
+         self.bias = bias
+         self.output = output
++        self._sm89_fp8_prefill = sm89_fp8_dense.sm89_bf16_prefill_eligible(source, weight, output)
+         declare(session, (self.plan.request(
+             name=name,
+             prepare_call=lambda state: PreparedCall(run=lambda: state.run(source, weight, out=output, bias=bias)),
+@@ -198,6 +200,17 @@
+         return self
+ 
+     def __call__(self, source: torch.Tensor) -> torch.Tensor:
++        if getattr(self, "_sm89_fp8_prefill", False):
++            res = sm89_fp8_dense.sm89_bf16_linear_fp8(source, self.weight, self.bias)
++            if self.output is not None:
++                self.output.copy_(res)
++                return self.output
++            shape, stride, dtype = self.output_layout
++            if tuple(res.shape) == shape and res.stride() == stride and res.dtype == dtype:
++                return res
++            output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
++            output.copy_(res)
++            return output
+         output = self.output
+         if output is None:
+             shape, stride, dtype = self.output_layout
+@@ -396,6 +409,19 @@
+             # Operators receive UE8M0 scales as bytes, as b12x's own packed operators do.
+             scales = scales.view(torch.uint8)
+         self.parts = values, scales, gain
++        self._sm89_fp8_prefill = (
++            isinstance(weight, MXFP8LinearWeight)
++            and activation_mode == "a16"
++            and source_activation == "identity"
++            and sm89_fp8_dense.sm89_mxfp8_prefill_eligible(
++                source, weight.in_features, weight.padded_in_features, weight.out_features, output
++            )
++        )
++        if self._sm89_fp8_prefill:
++            from b12x.gemm.blockscaled._a16 import scale_storage as _b12x_scale_storage
++            self._sm89_mx_w = values.view(torch.uint8)
++            self._sm89_mx_s = _b12x_scale_storage(scales, weight.out_features, weight.padded_in_features, 32)
++            self._sm89_mx_lin = 1 if scales.ndim == 3 else 0
+         # Packing can replace the checkpoint storage, including integer payloads
+         # and byte-encoded scales. Their bits must not become export dependencies.
+         planes = (*self.parts, self.activation_scale)
+@@ -450,6 +476,25 @@
+         self.preparation_arena = None
+ 
+     def __call__(self, source: torch.Tensor, *, encoded_bases=None) -> torch.Tensor:
++        if getattr(self, "_sm89_fp8_prefill", False) and encoded_bases is None:
++            res = sm89_fp8_dense.sm89_mxfp8_linear_fp8(
++                source,
++                self._sm89_mx_w,
++                self._sm89_mx_s,
++                self._sm89_mx_lin,
++                self.weight.in_features,
++                self.weight.padded_in_features,
++                self.bias,
++            )
++            if self.output is not None:
++                self.output.copy_(res)
++                return self.output
++            shape, stride, dtype = self.output_layout
++            if tuple(res.shape) == shape and res.stride() == stride and res.dtype == dtype:
++                return res
++            output = torch.empty_strided(shape, stride, dtype=dtype, device=source.device)
++            output.copy_(res)
++            return output
+         output, workspace = self.output, self.workspace
+         if output is None:
+             if self.workspace_nbytes is None:
+@@ -633,7 +678,8 @@
+         from b12x.gemm.blockscaled._a16 import _weight_parts
+ 
+         for projection in projections:
+-            if not isinstance(projection, QuantizedProjection) or projection.bias is not None:
++            if (not isinstance(projection, QuantizedProjection) or projection.bias is not None
++                    or getattr(projection, "_sm89_fp8_prefill", False)):
+                 return False
+             values, _, gain, fp4 = _weight_parts(projection.weight)
+             if values.dtype not in (torch.float8_e4m3fn, torch.uint8) or gain is not None or fp4:
+--- a/hyperflare_recipes/components/weights.py
++++ b/hyperflare_recipes/components/weights.py
+@@ -1313,9 +1313,12 @@
+                 self._copy(scales, scale[:, first // 32:last // 32] if projection == "down_proj" else scale[first:last])
+         self._session.flush()
+         ones = persistent_copy(torch.ones(count, dtype=torch.float32, device=self.device))
+-        return moe.prepare_weights(plan=plan, weights=moe.PackedWeights(
++        prepared = moe.prepare_weights(plan=plan, weights=moe.PackedWeights(
+             w13=w13, w2=w2, w13_block_scales=s13, w2_block_scales=s2,
+             w13_global_scales=ones, w2_global_scales=ones), allocate=persistent_empty)
++        from .sm89_fp8_moe import repack_mxfp8_experts_to_k128_inplace
++        repack_mxfp8_experts_to_k128_inplace(prepared)
++        return prepared
+ 
+     def load_fp4_experts(self, prefixes, *, hidden_size, intermediate_size, format, activation_mode,
+                          intermediate_range=None, scale_vectors=None, swiglu_limit=None,

@@ -11,14 +11,12 @@
 
 本仓库直接基于官方 **`NVIDIA/hyperflare-inference v0.7.3`**（含 PR #894 原生 SM89 规划器、PR #849 自动 ELF64 CUDA Stack 裁剪、PR #851 Prefill 尾块串联、PR #726 零拷贝快启）构建，补齐了 4 项 Hy4-Flash 运行时兼容（96 维 Engram、`RowNewline` 视觉、`HyArgumentTags` 工具解析、Jinja `.format()`），并随附完整的 SM89 自研 Triton 算子、离线权重转换器与一键导出/部署脚本，分为两个独立方案：
 
-- **Part 1 — 双卡 2× RTX 4090 48G（TP2 MXFP4 高精度混合量化）**：[完整复现教程 → `sm89-hy4-flash/docs/PART1_TP2_MXFP4.md`](sm89-hy4-flash/docs/PART1_TP2_MXFP4.md)
+- **Part 1 — 双卡 2× RTX 4090 48G（TP2 MXFP4 高精度混合量化 · V2 破万 Prefill）**：[完整复现教程 → `sm89-hy4-flash/docs/PART1_TP2_MXFP4.md`](sm89-hy4-flash/docs/PART1_TP2_MXFP4.md)
   - 41 层 MoE 路由专家转为 OCP **MXFP4**（`E2M1 + UE8M0 K/32`，`cos ≈ 0.9937`，16/16 专家零跳过全算）；Attention / 共享专家 / DFly2 / Engram 保持 MXFP8/BF16；
-  - [视觉权重预取正式档](sm89-hy4-flash/docs/TP2_COMPACT_MOE.md)实测 **559,360 tokens 共享窗口**，比 456,960 的常驻档增加 **22.4%**。单路 20 题合计 **153.91 tok/s**，单次 559,029 tokens 检索首字耗时 **70.20 秒**。使用此档需要配套引擎、映射和签名核心。
-  - 通用导出档使用 **2 张 RTX 4090 48G + ≥192 GiB 主机 RAM**，支持完整 `16384` 高清识图、~**383K–405K** 纯显存 KV + 64 GiB 内存前缀缓存、**4 并发 382 tokens/s**。
-- **Part 2 — 四卡 4× RTX 4090 48G（TP4 原生 FP8 / MXFP8 路线）**：[完整复现与 2026-12-15 深度优化教程 → `sm89-hy4-flash/docs/PART2_TP4_FP8.md`](sm89-hy4-flash/docs/PART2_TP4_FP8.md)
-  - 彻底放弃 4-bit 量化，全部 41 层 512 专家保留 **MXFP8**（`E4M3 + UE8M0 K/32`，`cos = 0.99992–1.00000`），通过自研 Roofline 分治 **W8A16 BF16-TC Triton MoE**（`sm89_fp8_moe.py`）在无 SM120 块缩放指令的 4090 上跑出满血性能；
-  - **2026-12-15 生产定档（`chunk=8192` + Rank 感知 VMM + 持久化 DSA 索引 + `speculative1x3` 图内重叠 + 长材料尾部换题复用）**：在 4× RTX 4090 48G（同 PCIe Switch、无 PRL 预留）上实测 **`607,232` GPU KV tokens**（`+56 GiB` 主机内存前缀缓存）、**Prefill `10,026–10,584 tok/s`**（`512K` 达 `9,187 tok/s`、`603.6K` 贴上限达 `8,877 tok/s`）、**单路 Decode `160.8–213.2 tok/s` / 4 并发 `425.6 tok/s`**、130K 长材料换题复用 **`12.26s → 0.80s`**、双图 `1024×1024` 识图 **`~1.0s`**（另提供 `597,760` KV / `0.5s` 极速视觉档与 `706,304` KV 极限容量档）。
-- **底层原理与 SM89 移植调优手册**：[深度技术文档 → `sm89-hy4-flash/docs/SM89_ARCHITECTURE_AND_TUNING.md`](sm89-hy4-flash/docs/SM89_ARCHITECTURE_AND_TUNING.md)
+  - **2026-12-16 V2 算力释放升级（`SM89_PREFILL_FP8_DENSE=1`）**：叠加 1-pass 向量化行量化 + Hybrid cuBLASLt/K=128 FP8 稠密预填充 + `mutates_args` 零泄漏图池 + 126/126 BF16 无损解码压缩 + 27-block 视觉 DMA 预取，实测 **16K–100K Prefill 稳破 `10,023–10,140 tok/s`（200K `9,680 tok/s`）**，`speculative1x3` 单步 **`14.72 ms`**（代码 Decode **`173.7 tok/s`**），双图 `1024²` **`1.07s`**。
+- **Part 2 — 四卡 4× RTX 4090 48G（TP4 原生 FP8 / MXFP8 · V2 13.3K Prefill + 661.5K KV）**：[完整复现与 V2 深度优化教程 → `sm89-hy4-flash/docs/PART2_TP4_FP8.md`](sm89-hy4-flash/docs/PART2_TP4_FP8.md) · [SM89 解锁 660 TF 算力释放指南 → `sm89-hy4-flash/docs/SM89_UNLOCK_660TF_TUNING.md`](sm89-hy4-flash/docs/SM89_UNLOCK_660TF_TUNING.md)
+  - **2026-12-16 V2 ULTIMATE（`SM89_PREFILL_FP8_DENSE=1` + `SM89_PREFILL_FP8_MOE=1` + `27-block Vision DMA`）**：原地同字节 `MXFP8 K/32 → K=128 FP8 + FP32 Scale` 重排 + W8A8 NoAtomic MoE（单层 `M=8192` **2.03×** 提速，0 额外权重显存）+ 全量 Dense Hybrid FP8 V2 + 27-block 视觉双缓冲 DMA 预取；实测 **GPU KV 反超跃升至 `661,504` tokens（+54.3K）**、**Prefill 峰值 `13,301.5 tok/s`**（220K `12,412` / 291K `12,207 tok/s`）、**Decode `193–205 tok/s`**、130K 换题复用 **`9.81s → 0.75s`**、**6 张 `1024²` 多图识图仅 `2.60s`（`0.43s/图`，提速 5.57×）**。
+- **底层原理与 SM89 移植调优手册**：[架构与移植 → `SM89_ARCHITECTURE_AND_TUNING.md`](sm89-hy4-flash/docs/SM89_ARCHITECTURE_AND_TUNING.md) · [解锁 660 TF 调优实录 → `SM89_UNLOCK_660TF_TUNING.md`](sm89-hy4-flash/docs/SM89_UNLOCK_660TF_TUNING.md)
 
 ---
 
@@ -28,17 +26,15 @@
 
 表内成绩均在完整保留 **`16384` patch（`2048×2048` px）高清识图**、**60.9 GiB 主机 RAM Engram**、**固定 `width=3` MTP 投机解码**、**16/16 路由专家零跳过** 条件下实测获得：
 
-| 指标 | **Part 1: 2× RTX 4090 48G (TP2 MXFP4)** | **Part 2: 4× RTX 4090 48G (TP4 FP8 `8192` 生产优化档)** | **Part 2: 4× RTX 4090 48G (TP4 FP8 `8192` 通用导出档)** |
+| 指标 | **Part 1: 2×4090 TP2 MXFP4 (V2)** | **Part 2: 4×4090 TP4 FP8 (V2 `8192` + Vision DMA)** | **Part 2: 4×4090 TP4 FP8 (V1 `0949-opt` 基线)** |
 |---|---:|---:|---:|
-| **路由专家精度** | OCP MXFP4 (`cos ≈ 0.9937`) | MXFP8 E4M3 (`cos ≥ 0.99992`) | MXFP8 E4M3 (`cos ≈ 0.99965`) |
-| **Flare `v0.7.3` 自动栈裁剪** | `1024 B → 96 B` | `1024 B → 64 B` | `1024 B → 64 B` |
-| **GPU KV 池（满显存）** | **~405,000 tokens**（留 620M 仍达 `383,488`） | **`607,232 tokens`**（可选 `597,760` / `706,304` + 56 GiB RAM） | **`556,032 tokens`** (+56 GiB RAM) |
-| **1 并发 Decode** | **138 tokens/s** | **160.8（中文木构）/ 187.3（短文）/ 213.2（思考算术）tokens/s** | **165 tokens/s** |
-| **2 并发 Decode（总吞吐）** | **230 tokens/s** | **310.7 tokens/s** | **273 tokens/s** |
-| **4 并发 Decode（总吞吐）** | **382 tokens/s** | **425.6 tokens/s** | **444 tokens/s** |
-| **12K–220K Prefill** | 7,969 / 7,689 tokens/s | **10,026 – 10,584 tokens/s**（持久化 DSA `grid[1]=16`） | 9,834 / 9,534 tokens/s |
-| **极限拉满长文实测** | 380K (99.2%): 7,481 / 124 tokens/s | **512K: 9,187 / 174.3 tok/s；603.6K (99.4%): 8,877 tok/s 零报错** | 544K (97.9%): 8,811 / 160 tokens/s |
-| **长材料换题复用 / 双图 `1024²` 识图** | 识图 383 ms | **130K 换题 `12.26s → 0.80s`（15.3×） / 双图 `0.99–1.07s`（`fast598` `0.48–0.56s`）** | 识图 364 ms |
+| **路由专家精度** | OCP MXFP4 (`cos ≈ 0.9937`) | **K=128 FP8 + FP32 Scale** (`cos = 0.99971`, 0 额外显存) | MXFP8 E4M3 (`cos ≥ 0.99992`) |
+| **Prefill 算力路径** | Dense Hybrid FP8 V2 (`SM89_PREFILL_FP8_DENSE=1`) | **Dense Hybrid FP8 V2 + W8A8 NoAtomic MoE (`2.03×`)** | W8A16 BF16 + `atomic_add` |
+| **GPU KV 池** | **`370,688`**（含 `-1110M` 预留）/ **~440K+**（无预留） | **`661,504 tokens`**（+56 GiB RAM，262 快照槽） | `607,232 tokens` (+56 GiB RAM) |
+| **1 并发 Decode** | **`147–173.7 tok/s`** (`spec1x3 14.72 ms`) | **`192.8–205.0 tok/s`** (`spec1x3 11.46 ms`) | `160.8–213.2 tok/s` (`11.38 ms`) |
+| **4 并发 Decode（总吞吐）** | **`305.5–382 tok/s`** | **`392–425+ tok/s`** | `425.6 tok/s` |
+| **12K–220K Prefill** | **`9,680 – 10,140 tok/s`**（100K 稳破万） | **`12,034 – 13,301.5 tok/s`**（291K 仍达 **`12,207 tok/s`**） | `10,026 – 10,584 tok/s` |
+| **长材料换题复用 / 多图 `1024²` 识图** | 双图 **`1.07s`**（27-block DMA） | **130K 换题 `9.81s → 0.75s` / 6×1024 多图 `2.60s` (`0.43s/图`)** | 130K `12.26s → 0.80s` / 双图 `~1.0s` |
 
 ---
 
