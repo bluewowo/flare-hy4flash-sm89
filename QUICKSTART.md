@@ -1,276 +1,120 @@
-# Flare serving quickstart
+# 在四张 RTX 4090 上启动 Hy4-Flash FP8
 
-Run a prepared Hyperflare model core with the `flare` CLI, either on
-[one machine](#single-machine) or on [a cluster through Orbit](#cluster-through-orbit).
-A runtime core contains the prepared weights, kernels, CUDA graphs, and frontend
-assets. Serving needs Flare and a compatible NVIDIA driver; Python, Ignition,
-and the CUDA toolkit are not required.
+本指南从腾讯 FP8 原始权重构建一个 **TP4、八路文本并发** 的 Flare 服务。已有本仓库生成的工作目录可直接跳到[重启服务](#重启服务)。使用上游预制核心或 Orbit 集群的读者请看 [Flare serving quickstart](QUICKSTART.upstream.md)。
 
-These examples use Linux. Single-machine serving is also available through the
-[Windows CLI and desktop app](docs/windows.md), distributed in
-[binary releases](docs/packaging-and-release.md#binary-releases). Orbit commands
-require a Linux build at the moment.
+## 准备主机
 
-For Docker, see [the serving container](docs/packaging-and-release.md#serving-container).
+需要单台 Linux x86-64 主机，四张 **48 GB 版** RTX 4090，每张启动前至少空闲 46 GiB。四卡必须能相互直接访问显存。脚本在导出前检查 12 个有向 CUDA P2P 连接。普通 24 GB 版不满足显存要求。
 
-## Before you start
+建议准备 256 GiB 以上主机内存及 1 TiB 可用 SSD。容量估算包含约 267 GiB 原始权重、215 GiB 转换检查点、222 GiB 核心，以及编译缓存和导出期间的临时分片。工作目录内的文件系统须支持硬链接。
 
-1. Download Flare for your CPU architecture from a
-   [binary release](docs/packaging-and-release.md#binary-releases), extract the
-   archive, and put its `flare` executable on your `PATH`. Alternatively, install a
-   [Debian package](docs/packaging-and-release.md#debian-package). Check the installation:
+本次测试使用 Ubuntu 24.04、NVIDIA 驱动 595.71.05、CUDA Toolkit 13.0、Python 3.12 和 Rust 1.94.1。请先安装驱动、完整 CUDA Toolkit 和 rustup。下面的命令用于在 Ubuntu 24.04 上安装其余构建工具。
 
-   ```sh
-   flare --version
-   flare run --help
-   ```
-
-2. Obtain a prepared core from its publisher, either as local files or from a
-   Hugging Face repository containing Flare cores. A source Transformers
-   checkpoint cannot be served directly. The core must match your GPU
-   architecture, GPU count, topology, and available memory. Keep its primary
-   `.safetensors` file, companion files, and any symlink targets together.
-
-3. Have the publisher's public verification profile available. Repository
-   downloads can prompt to import `publisher.json`; local cores can use
-   `--publisher-keys /path/to/publisher.json`. On first use, review the signing
-   fingerprint, publisher identity, and model license, then type the exact
-   publisher namespace when prompted. Importing a key and approving execution
-   are separate steps. See [publisher trust](docs/signing.md).
-
-The commands below use example paths, hostnames, and repository names. Replace
-them with your core and hosts. If you need to create a core, follow
-[model preparation](docs/model-preparation.md) separately.
-
-## Single machine
-
-Run a core published on Hugging Face, such as Qwen3.8 Flash Next:
-
-```sh
-flare run local-inference-lab/Qwen3.8-Flash-Next-FLARE --gpus 0 \
-  --host 127.0.0.1 --port 8000 --served-model-name model
+```bash
+sudo apt-get update
+sudo apt-get install -y git build-essential cmake ninja-build nasm pkg-config curl ca-certificates \
+  libssl-dev liburing-dev libzstd-dev protobuf-compiler python3.12-dev python3.12-venv
+rustup toolchain install 1.94.1
+export RUSTUP_TOOLCHAIN=1.94.1
+export CUDA_HOME=/usr/local/cuda
+export PATH="$CUDA_HOME/bin:$PATH"
 ```
 
-Flare downloads the core if needed and detects the GPU's hardware revision.
-The [Qwen package](https://huggingface.co/local-inference-lab/Qwen3.8-Flash-Next-FLARE)
-provides single-GPU variants for DGX/RTX Spark (`gb10`) and RTX PRO 6000 Blackwell
-(`gb202`). If a revision contains several primary core files, add
-`--filename FILE`; `--revision REVISION` selects a revision explicitly.
+用实际安装目录替换 `CUDA_HOME`。后续命令在同一普通用户下执行。先确认工具可用、文件描述符硬上限至少为 65536，并检查 GPU、内存和磁盘余量。
 
-See [published cores](docs/cli-design.md#downloading-published-cores).
-
-Alternatively, run a manually prepared or downloaded core in a terminal:
-
-```sh
-flare run /data/models/model.safetensors --gpus 0 \
-  --publisher-keys /data/models/publisher.json \
-  --host 127.0.0.1 --port 8000 --served-model-name model
+```bash
+nvcc --version
+rustc --version
+python3.12 --version
+protoc --version
+ulimit -Hn
+nvidia-smi --query-gpu=index,name,memory.total,memory.free --format=csv
+nvidia-smi topo -m
+free -h
+df -h "$HOME"
 ```
 
-For a deployment prepared for two GPUs in the same machine, use `--gpus 0,1`.
-A core can contain multiple prepared deployments. `--tensor-parallel N` selects
-the prepared rank count; the selected GPU count must match the deployment's
-local rank count. These flags do not repartition weights or create a deployment.
+## 选择权重来源
 
-When several deployments share a TP size, Flare selects a compatible one using
-GPU capabilities, available device and host memory, and serving settings. To
-select one explicitly, inspect the core with `flare inspect CORE --plain` and
-pass its signed ID with `--deployment ID`. See
-[deployment selection](docs/cli-design.md#32-native-serving-flags).
+先克隆代码并选择四张卡。保留 `.git`，构建脚本会从当前提交提取运行时源码。工作目录应放在仓库外，首次运行时让脚本创建。若预先建好该目录，请确认其所有者为当前用户且权限为 0700。
 
-Wait for the HTTP listener, then run these commands in another terminal:
-
-```sh
-curl --fail http://127.0.0.1:8000/health
-curl --fail http://127.0.0.1:8000/v1/models
-curl --fail http://127.0.0.1:8000/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"model","messages":[{"role":"user","content":"Hello!"}],"max_tokens":128}'
+```bash
+git clone https://github.com/bluewowo/flare-hy4flash-sm89.git
+cd flare-hy4flash-sm89
+export CUDA_VISIBLE_DEVICES=0,1,2,3
 ```
 
-Point an OpenAI-compatible client at `http://127.0.0.1:8000/v1` with model name
-`model`. Stop Flare with Ctrl-C in its serving terminal, or send SIGTERM, so
-native GPU work drains before resources are released.
+下列两种启动方式任选一种。首次构建都需要联网获取 GitHub、Cargo、PyPI 和 PyTorch 的依赖。
 
-To accept requests from other machines, use `--host 0.0.0.0` and connect clients
-to the serving host's address. Use `--api-key-file /path/to/api-key` to enable
-authentication; clients then send `Authorization: Bearer KEY`. The file contains
-the key itself. Serving has no authentication by default unless configured.
+**自动下载**　脚本下载[腾讯 Hy4-flash-FP8 固定修订](https://huggingface.co/tencent/Hy4-flash-FP8/tree/c658d020bd502f2d388328caf73dbda42668de54)。按模型许可要求准备下载权限。
 
-## Cluster through Orbit
-
-This example serves a two-rank multi-host core on two DGX Sparks named
-`spark1` and `spark2`. Each host runs one GPU rank under a Flare agent. A
-controller runs the Orbit commands and can be a separate Linux machine without
-a GPU. The HTTP API runs on rank zero's host.
-
-Install compatible Flare builds on the controller and serving hosts, obtain a
-core containing a two-host deployment, and configure the RoCE fabric according
-to the [multi-host requirements](docs/multi-host.md#requirements), which specify
-hardware, memory, transport libraries, and networking. Run
-`flare doctor` on each Spark before launch; Orbit does not configure the fabric.
-
-### Install and pair the agents
-
-On **each serving host**, as the user who owns the model files, run:
-
-```sh
-flare agent install
-systemctl --user status flare-agent
+```bash
+bash sm89-hy4-flash/tp4.sh up "$HOME/hy4-tp4"
 ```
 
-Installation copies Flare into the user's agent directory, enables the systemd
-user service, requests login lingering, and prints a fingerprint and a one-time
-pairing code. The default agent listener is TCP port 29900.
+**本地权重**　将最后一个参数替换为含 `model.safetensors.index.json`、148 个权重分片、配置、分词器和聊天模板的官方 FP8 目录。本仓库的四卡实测使用这种方式。
 
-Updating the CLI does not update installed agents. For agent upgrades and
-protocol compatibility, follow
-[agent setup and pairing](docs/orbit.md#agent-setup-and-pairing).
-
-Use `spark1` as the **controller** for this example. Pair both hosts, including
-its own agent, using the code each host printed:
-
-```sh
-flare orbit pair spark1 --code CODE_FROM_SPARK1
-flare orbit pair spark2 --code CODE_FROM_SPARK2
+```bash
+bash sm89-hy4-flash/tp4.sh up "$HOME/hy4-tp4" /models/Hy4-flash-FP8
 ```
 
-Compare the reported fingerprints with those printed on the hosts. A paired
-controller can run code as the agent user. Pairing records the nodes in
-`~/.config/flare/orbit.toml` on the controller.
+## 判断构建进度
 
-The pairing address must be reachable from the controller. Orbit records the
-agent's reported hostname as its node name; these examples assume those names
-are `spark1` and `spark2`. Use the names printed by pairing if yours differ.
+`up` 在前台运行。脚本安装独立 Python 环境，按[固定提交与补丁清单](sm89-hy4-flash/docs/PART2_TP4_FP8.md#自动完成的构建与补丁)构建本机引擎。它会自动完成以下工作，无需手工执行中间脚本。
 
-Add this cluster definition to that file, using the node names recorded during
-pairing:
+| 日志或文件 | 如何判断 |
+| --- | --- |
+| `Checked 2199 indexed tensors in 148 files` | 原始索引与分片中的张量名一致 |
+| `Checked 127991 indexed tensors in 49 files` | 普通张量、41 层路由专家、四张 Engram 表已转换 |
+| `Construct graph catalog` | 每卡应有 50 个规格，包含八路的三种验证宽度 |
+| `Compile model forwards` | 四卡实测约 21 分钟。这时 GPU 利用率可能很低，可看下方的缓存更新时间 |
+| `Verified six signatures` | 已验证核心、部署及四个 rank 的签名。原始核心和优化核心都要验证 |
+| `Start server` | 等待本机模型接口可用，再发请求 |
 
-```toml
-[cluster.sparks]
-nodes = ["spark1", "spark2"]
+编译较久时，在第二个终端查看最近写入的文件。
+
+```bash
+find "$HOME/hy4-tp4/kernel-cache" -type f -printf '%T+ %p\n' | sort -r | head
 ```
 
-Check that both agents are reachable:
+若中断，先排除报错，再用原参数和工作目录重试。转换器会检查已有分片。若 `raw-core.txt` 已记录通过验签的原始核心，后处理可以从这里继续。**不要删除私钥、编辑签名或复制他人的映射文件。** 更换权重或补丁版本时请使用新的工作目录。详见[本机签名和信任](sm89-hy4-flash/docs/PART2_TP4_FP8.md#本机签名和信任)。
 
-```sh
-flare orbit status --cluster sparks
+## 验收服务
+
+保持服务终端运行。在同一主机另开终端，进入克隆的仓库目录。
+
+```bash
+curl -fsS http://127.0.0.1:8075/v1/models
+bash sm89-hy4-flash/tp4.sh check "$HOME/hy4-tp4"
 ```
 
-`sparks` is the cluster name, and `spark1` and `spark2` are node names. A
-cluster defines candidate hosts for placement. A serving group is one model
-instance and all its rank processes, managed together under a name supplied
-with `--name`. The commands below name the group `model`. The separate
-`--served-model-name model` sets the model name advertised to API clients;
-it does not name the Orbit group.
+模型列表应包含 `id=Hy4-Flash`、`flare.max_concurrency=8`、`flare.prefill_chunk_size=8192`。读取本机的 `max_model_len` 并为输出预留空间，所有活跃请求共享 GPU KV 池。接下来可[发送第一条聊天请求](README.md#发送第一条请求)。
 
-### Launch the model
+在服务空闲时执行以下任一验收命令。长文版包含短测，并追加五档检索。
 
-For a published Nemotron 3.5 Super VL core, select the two-rank deployment
-explicitly. This example requires the repository's `gb10` revision to provide
-a two-host TP2 deployment:
-
-```sh
-flare orbit run local-inference-lab/Nemotron-3.5-Super-VL-120B-A12B-FLARE \
-  --revision gb10 --tensor-parallel 2 \
-  --cluster sparks --name model --persistent --served-model-name model \
-  --host 0.0.0.0 --port 8000
+```bash
+bash sm89-hy4-flash/tp4.sh bench "$HOME/hy4-tp4"
 ```
 
-Orbit downloads repository cores on a candidate node; a separate
-`flare download` command on the controller is unnecessary. `--tensor-parallel 2`
-explicitly selects the prepared TP2 size. When several deployments share that
-size, Orbit selects one that fits the candidate hosts and serving settings;
-use `--deployment ID` only when you need a specific prepared variant. See
-[core sources](docs/multi-host.md#core-sources) for repository and file selection.
-
-Alternatively, if you prepared or downloaded the core manually, specify its
-primary file. For `/data/models/model-tp2.safetensors` on `spark1`, run from the
-controller:
-
-```sh
-flare orbit run spark1:/data/models/model-tp2.safetensors \
-  --tensor-parallel 2 \
-  --cluster sparks --name model --persistent --gpus 0 \
-  --host 0.0.0.0 --port 8000 --served-model-name model \
-  --publisher-keys /path/on/controller/publisher.json
+```bash
+TP4_BENCH_LONG=1 bash sm89-hy4-flash/tp4.sh bench "$HOME/hy4-tp4"
 ```
 
-The verification profile path is on the controller. The `spark1:` prefix
-identifies a core already on that paired node; the controller does not need a
-local copy. Orbit places the ranks and starts them through the agents. Rank
-zero receives the complete core if needed, and peers fetch their required
-data. Each rank uses GPU 0 on its own host.
+核对 `C=8 active_peak=8`、`Vision passed red`、`Vision passed blue` 和 `Tool schema passed`。长文版还应报告 `Long retrieval passed`。吞吐与延迟的计算方式见[性能实测](README.md#性能实测)。
 
-Choose one launch command. To switch cores under the same saved group name,
-stop the running group first, then launch the other core with `--persistent`
-to update its saved configuration. Settings omitted from that command retain
-their saved values.
+## 重启服务
 
-Inspect the printed placement to find rank zero. With this two-node list and
-two eligible hosts, `spark1` is rank zero. In another terminal, check its API:
+在服务终端按 Ctrl+C 停止。再次运行时使用创建核心的用户、同一工作目录和相同 GPU 顺序。`serve` 加载已有核心，省去权重转换和导出。
 
-```sh
-curl --fail http://spark1:8000/health
-curl --fail http://spark1:8000/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"model","messages":[{"role":"user","content":"Hello!"}],"max_tokens":128}'
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3 bash sm89-hy4-flash/tp4.sh serve "$HOME/hy4-tp4"
 ```
 
-Point clients at `http://spark1:8000/v1`. To require a bearer key, add
-`--api-key-file /path/on/spark1/api-key` to the Orbit launch. The key file must
-exist on rank zero's host; supply the key in client requests.
+默认只监听本机回环地址。需要局域网访问时，先通过防火墙或鉴权网关限制访问来源。停止现有实例后，可按需设置绑定地址和端口。以下示例监听所有 IPv4 接口。
 
-### Monitor and stop
-
-The launch attaches to the group. Ctrl-C in that terminal stops it. Add
-`--detach` to the launch command to return after process startup instead.
-From the controller:
-
-```sh
-flare orbit ls --cluster sparks
-flare orbit dashboard --cluster sparks
-flare orbit attach model --cluster sparks
-flare orbit stop model --cluster sparks
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2,3 FLARE_HOST=0.0.0.0 FLARE_PORT=8075 \
+  bash sm89-hy4-flash/tp4.sh serve "$HOME/hy4-tp4"
 ```
 
-Ctrl-C during `orbit attach` only detaches; use `orbit stop` to stop the group.
-Disconnecting the controller leaves ranks running. Each launch has a unique ID,
-shown by `orbit ls`; use that ID to distinguish runs sharing a group name.
-
-### Restart with saved settings
-
-Both launch examples use `--persistent` to save the `model` group in the
-controller's `~/.config/flare/orbit.toml`. The definition retains the core
-reference, candidate nodes, GPU constraints, serving options, and publisher
-settings. After stopping the group, restart it from the same controller without
-repeating those settings:
-
-```sh
-flare orbit run --name model --detach
-```
-
-You do not need to repeat `--cluster sparks`: the definition retains candidate
-nodes. `--detach` returns after process startup; check `/health` before sending
-requests. Omit `--detach` to stay attached. Persistence saves settings but does
-not automatically restart serving after failure or reboot.
-
-For a one-run override, supply only the changed settings:
-
-```sh
-flare orbit run --name model --port 8001 --detach
-```
-
-Stop the running group before launching it again. Overrides affect that launch
-only; add `--persistent` again to save the changed settings for future starts.
-To remove a stopped group's saved definition and retained run history:
-
-```sh
-flare orbit rm model
-```
-
-Removal leaves cached cores in place and requires all paired nodes to be
-reachable. Saved definitions belong to the controller; another controller
-needs the corresponding Orbit configuration to reuse them. See
-[persistent groups](docs/orbit.md#persistent-and-ephemeral-groups) for details.
-For placement, caching, and protocol details, see the [Orbit reference](docs/orbit.md).
+客户端使用服务器局域网地址和 `/v1` 路径。修改端口后，验收终端也要设置对应的 `FLARE_PORT`。日常使用无需共享工作目录或传递签名私钥。
