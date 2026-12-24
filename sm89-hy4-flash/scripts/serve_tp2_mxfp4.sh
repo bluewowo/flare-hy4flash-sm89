@@ -6,14 +6,14 @@
 #   export WORK_DIR=/path/to/flare-hy4-work
 #   export CUDA_VISIBLE_DEVICES=0,1
 #   bash sm89-hy4-flash/scripts/serve_tp2_mxfp4.sh \
-#     "$WORK_DIR/cores/models/Hy4-flash-SM89-MXFP4/<exported-core>/model.safetensors"
+#     "$(cat "$WORK_DIR/raw-core.txt")"
 
 set -euo pipefail
 
 CORE="${1:?Usage: serve_tp2_mxfp4.sh CORE [--vision-prefetch | --compact-moe] [--check] [extra flare args...]}"
 shift
 
-WORK_DIR="${WORK_DIR:?Set WORK_DIR to your setup_env.sh workspace}"
+WORK_DIR="${WORK_DIR:?Set WORK_DIR to your TP2 workspace}"
 profile=standard
 case ${1:-} in
   --vision-prefetch)

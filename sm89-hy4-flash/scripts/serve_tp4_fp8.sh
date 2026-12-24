@@ -1,39 +1,34 @@
 #!/usr/bin/env bash
-# Part 2: Serve Hy4-Flash SM89 FP8 on 4x RTX 4090 48G (TP4) using Flare v0.7.3
-#
+# Serve an SM89 TP4 core. Use tp4.sh serve to verify the complete deployment.
+# Only the three reference profiles below require matching binary and core digests.
 # Modes (optional first flag immediately after CORE):
 #   (none)              : Generic standard mode (balanced scheduler, no placement digest gate).
 #   --custom-profile    : Self-built engine (with helios-tp4-reuse-and-rank-placement.patch) +
 #                         self-generated <executable>.placement.json + throughput scheduler.
-#                         Does NOT require reference 165 build SHA-256 digests.
 #   --fast-vision-600k  : Reference 607,232-KV profile (strict SHA-256 verification).
 #   --fast-vision       : Reference 597,760-KV profile (strict SHA-256 verification).
 #   --max-kv            : Reference 706,304-KV profile (strict SHA-256 verification).
 #
-# Memory note:
-#   Engram tables occupy ~60.9 GiB host RAM. On 128 GiB RAM machines, set:
-#     PREFIX_CACHE_MEMORY=16G  (or 24G) instead of the default 64G!
-#
-# Usage:
-#   export WORK_DIR=/path/to/flare-hy4-work
+# Example for a locally optimized core with its own placement file:
+#   export WORK_DIR=/path/to/hy4-tp4
 #   export CUDA_VISIBLE_DEVICES=0,1,2,3
-#   bash sm89-hy4-flash/scripts/serve_tp4_fp8.sh \
-#     "$WORK_DIR/cores/models/Hy4-flash-SM89-FP8/<exported-core>/model.safetensors" \
-#     [--custom-profile | --fast-vision-600k | --fast-vision | --max-kv] [--check] [extra flare args...]
+#   bash sm89-hy4-flash/scripts/serve_tp4_fp8.sh "$WORK_DIR/optimized/model.safetensors" --custom-profile
 
 set -euo pipefail
 
 CORE="${1:?Usage: serve_tp4_fp8.sh CORE [--custom-profile | --fast-vision-600k | --fast-vision | --max-kv] [--check] [extra flare args...]}"
 shift
 
-WORK_DIR="${WORK_DIR:?Set WORK_DIR to your setup_env.sh workspace}"
+WORK_DIR="${WORK_DIR:?Set WORK_DIR to your TP4 workspace}"
 PREFIX_MEM="${PREFIX_CACHE_MEMORY:-${HOST_PREFIX_CACHE_LIMIT:-64G}}"
 
+default_bin="$WORK_DIR/bin/flare"
+if [[ ! -x $default_bin ]]; then default_bin="$WORK_DIR/flare"; fi
 profile=standard
 case ${1:-} in
   --custom-profile)
     profile=custom
-    FLARE_BIN="${FLARE_BIN:-$WORK_DIR/flare}"
+    FLARE_BIN="${FLARE_BIN:-$default_bin}"
     shift ;;
   --fast-vision-600k)
     profile=fast-vision-600k
@@ -79,7 +74,7 @@ verify_digest() {
 }
 
 validate_placement_json() {
-  python3 - "$1" << 'PY'
+  python3 -I - "$1" << 'PY'
 import json, sys
 path = sys.argv[1]
 plans = json.load(open(path))
@@ -105,7 +100,8 @@ if [[ $profile == custom ]]; then
   if [[ -r "$PLACE_FILE" ]]; then
     validate_placement_json "$PLACE_FILE"
   else
-    echo "Warning: placement file not found at $PLACE_FILE (continuing without VMM host placement)" >&2
+    echo "Missing TP4 placement file $PLACE_FILE. Use tp4.sh build to regenerate it." >&2
+    exit 1
   fi
   scheduling=(--scheduler-policy "${HY4_SCHEDULER:-throughput}" --prefix-cache-memory "$PREFIX_MEM")
 elif [[ $profile != standard ]]; then
@@ -115,7 +111,7 @@ elif [[ $profile != standard ]]; then
   verify_digest "$CORE" "$manifest" manifest
   scheduling=(--scheduler-policy throughput --prefix-cache-memory "$PREFIX_MEM")
 else
-  FLARE_BIN="${FLARE_BIN:-$WORK_DIR/flare}"
+  FLARE_BIN="${FLARE_BIN:-$default_bin}"
   scheduling=(--scheduler-policy balanced --prefix-cache-memory "$PREFIX_MEM")
 fi
 

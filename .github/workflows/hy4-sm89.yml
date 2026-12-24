@@ -1,0 +1,36 @@
+name: Hy4 SM89 recipe checks
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'sm89-hy4-flash/**'
+      - 'helios/proto/**'
+      - '.github/workflows/hy4-sm89.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cpu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install CPU test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+          python -m pip install pytest==9.2.0 cryptography==50.0.2 protobuf==7.36.2 safetensors==0.8.0 Pillow==12.3.0
+      - name: Check launchers and runtime patch against the checked-out commit
+        run: |
+          for script in sm89-hy4-flash/{,scripts/}*.sh; do bash -n "$script"; done
+          git apply --check sm89-hy4-flash/patches/helios-tp4-reuse-and-rank-placement.patch
+      - name: Test TP2 and TP4 without weights or GPUs
+        run: python -m pytest -q sm89-hy4-flash/tests -rs

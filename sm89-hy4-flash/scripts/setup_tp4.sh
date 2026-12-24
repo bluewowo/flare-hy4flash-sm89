@@ -4,7 +4,16 @@ work=${WORK_DIR:?}
 pack=$(cd "$(dirname "$0")/.." && pwd -P)
 root=$(dirname "$pack")
 jobs=${JOBS:-12}
-for tool in git cmake nasm protoc pkg-config nvcc cargo rustc flock tar; do
+command -v git >/dev/null || { echo "Missing build dependency git" >&2; exit 1; }
+# A ZIP nested inside another repository must never archive the parent's HEAD.
+if [[ ! -d "$work/runtime" ]]; then
+    if [[ $(git -C "$root" rev-parse --show-toplevel 2>/dev/null) != "$root" ]] ||
+       ! git -C "$root" cat-file -e HEAD:flare-cli/Cargo.toml 2>/dev/null; then
+        echo "Build from a Git checkout. Run git clone https://github.com/bluewowo/flare-hy4flash-sm89.git and keep .git" >&2
+        exit 2
+    fi
+fi
+for tool in cmake nasm protoc pkg-config nvcc cargo rustc flock tar; do
     command -v "$tool" >/dev/null || { echo "Missing build dependency $tool" >&2; exit 1; }
 done
 mkdir -p "$work"/{tmp,native,src,logs,bin}

@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -127,3 +128,24 @@ def test_tp4_scripts_help_and_syntax():
     for script in ("generate_tp4_placement.py", "optimize_tp4_core.py"):
         res = subprocess.run([sys.executable, str(KIT / "scripts" / script), "--help"], check=True, capture_output=True, text=True)
         assert "--core" in res.stdout
+
+
+def test_tp4_workspace_engine_and_required_placement(tmp_path):
+    engine = tmp_path / "bin/flare"
+    engine.parent.mkdir()
+    shutil.copy2(shutil.which("true"), engine)
+    core = tmp_path / "model.safetensors"
+    core.write_bytes(b"fixture")
+    (tmp_path / "ignition.toml").write_text("[paths]")
+    (tmp_path / "development-publisher.json").write_text(json.dumps([{"public_key": list(range(32))}]))
+    env = {"PATH": os.environ["PATH"], "WORK_DIR": str(tmp_path)}
+    cmd = ["bash", KIT / "scripts/serve_tp4_fp8.sh", core, "--custom-profile", "--check"]
+    missing = subprocess.run(cmd, env=env, text=True, capture_output=True)
+    assert missing.returncode and "Missing TP4 placement" in missing.stderr
+    placement = engine.with_suffix(".placement.json")
+    placement.write_text(json.dumps([dict(rank=0, allocation="weights", size_mib=8, host_ranges_mib=[[0, 2]])]))
+    result = subprocess.run(cmd, env=env, text=True, capture_output=True, check=True)
+    assert str(engine) in result.stdout
+    placement.write_text("[]")
+    invalid = subprocess.run(cmd, env=dict(env, PYTHONOPTIMIZE="1"), text=True, capture_output=True)
+    assert invalid.returncode and "placement must be a non-empty" in invalid.stderr

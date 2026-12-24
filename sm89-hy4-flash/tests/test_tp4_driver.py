@@ -177,3 +177,17 @@ def test_payload_catalog_matches_repacked_executable():
     assert dep.payloads[0] == rank.payloads[0] == c.PayloadDescriptor(id=digest(b"abcd"), nbytes=4)
     with pytest.raises(ValueError, match="Inconsistent"):
         update_payload(rank, dep, loc, old, b"abc")
+
+
+@pytest.mark.parametrize("tp", [2, 4])
+def test_setup_rejects_archive_nested_in_unrelated_git_tree(tmp_path, tp):
+    parent = tmp_path / "parent"
+    subprocess.run(["git", "init", "-q", parent], check=True)
+    archive = parent / "download" / KIT.name
+    shutil.copytree(KIT, archive)
+    work = tmp_path / "work"
+    result = subprocess.run(["bash", archive / f"tp{tp}.sh", "setup", work],
+                            cwd=parent, text=True, capture_output=True)
+    assert result.returncode == 2 and "git clone" in result.stderr
+    assert not (work / "venv").exists()
+    assert not (work / tp4.KEY).exists()

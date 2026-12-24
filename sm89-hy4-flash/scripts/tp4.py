@@ -301,6 +301,7 @@ def main(action, source, parallel="4"):
     placement = work / "bin/flare.placement.json"
     if tp == 4:
         from generate_tp4_placement import generate_placement
+        require(placement.is_file(), f"Missing TP4 placement file {placement}. Use tp4.sh build to regenerate it.")
         rules = json.loads(placement.read_text())
         require(rules == generate_placement(core, "v2-dma"), "Placement does not match this TP4 core")
     else:
