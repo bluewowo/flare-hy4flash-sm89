@@ -1,0 +1,272 @@
+--- a/hyperflare_recipes/components/weights.py
++++ b/hyperflare_recipes/components/weights.py
+@@ -1282,6 +1282,11 @@
+         prefixes = tuple(prefixes)
+         first, last = _aligned_range(intermediate_range, intermediate_size, 32)
+         local, count = last - first, len(prefixes)
++        from .sm89_fp8_moe import sm89_prefill_fp8_moe_enabled
++        if (self.device.type != 'cuda' or torch.cuda.get_device_capability(self.device) != (8, 9)
++            or not sm89_prefill_fp8_moe_enabled() or first % 128 or last % 128
++            or count != 512 or hidden_size != 1536 or intermediate_size != 1536 or local != 384):
++            raise ValueError("Hy4.1 direct FP8 requires SM89 TP4 + K128 kernels and aligned expert slices")
+         # No provenance is recorded: _record_fp4_expert_owner_provenance maps unchanged FP4 owners, and
+         # b12x swizzles the scale grids copied here, so these experts stay unprovenanced rather than
+         # claim a byte mapping that the retained owners do not have.
+@@ -1306,20 +1311,25 @@
+                                  else (intermediate_size, hidden_size))
+                 if source.dtype != torch.float8_e4m3fn or source.shape != (rows, columns):
+                     raise ValueError(f"{prefix}.{projection}: MXFP8 weight geometry or dtype mismatch")
+-                if scale.dtype not in (torch.uint8, torch.float8_e8m0fnu) or scale.shape != (rows, columns // 32):
+-                    raise ValueError(f"{prefix}.{projection}: MXFP8 block scale geometry or dtype mismatch")
++                if scale.dtype != torch.float32 or scale.shape != (rows, columns // 128):
++                    raise ValueError(f"{prefix}.{projection}: expected direct K128 FP32 scales")
+                 self._copy(values, source[:, first:last] if projection == "down_proj" else source[first:last])
+-                scale = scale.view(torch.uint8)
+-                self._copy(scales, scale[:, first // 32:last // 32] if projection == "down_proj" else scale[first:last])
++                # b12x routes by original metadata itemsize. Keep F32 at both ends;
++                # only the canonical destination storage has the raw byte view.
++                source_scales = scale[:, first // 128:last // 128] if projection == "down_proj" else scale[first:last]
++                self._copy(scales.view(torch.float32), source_scales)
+         self._session.flush()
+         ones = persistent_copy(torch.ones(count, dtype=torch.float32, device=self.device))
+         prepared = moe.prepare_weights(plan=plan, weights=moe.PackedWeights(
+             w13=w13, w2=w2, w13_block_scales=s13, w2_block_scales=s2,
+             w13_global_scales=ones, w2_global_scales=ones), allocate=persistent_empty)
+-        from .sm89_fp8_moe import repack_mxfp8_experts_to_k128_inplace
+-        repack_mxfp8_experts_to_k128_inplace(prepared)
++        # The SM89 kernel consumes unmodified, row-major byte views; never requantize.
++        for field, owner in (("w1_fp4",w13),("w2_fp4",w2),("w1_blockscale",s13),("w2_blockscale",s2)):
++            view = getattr(prepared._impl, field)
++            if (view.data_ptr() != owner.data_ptr() or view.shape != owner.shape
++                or view.element_size() != 1 or not view.is_contiguous()):
++                raise RuntimeError(f"Unexpected SM89 weight layout for {field}")
+         return prepared
+-
+     def load_fp4_experts(self, prefixes, *, hidden_size, intermediate_size, format, activation_mode,
+                          intermediate_range=None, scale_vectors=None, swiglu_limit=None,
+                          swiglu_clamp_after_silu=False,
+--- a/hyperflare_recipes/recipes/hy4_flash/config.py
++++ b/hyperflare_recipes/recipes/hy4_flash/config.py
+@@ -55,6 +55,8 @@
+     target_index_layers: tuple[int, ...]
+     target_index_topk: int
+     heads: int = SPARSE_HEADS
++    logit_rank: int = 0
++    correction_slots: int = 0
+
+
+ @dataclass(frozen=True)
+@@ -240,7 +242,21 @@
+                 raise ValueError(
+                     f"Hy4-flash DFly2 requires dfly_target_index_topk == {INDEX_TOPK}, got {dfly_topk!r}"
+                 )
++            lc = bool(raw.get("dfly_enable_logit_correction"))
++            if lc:
++                required = dict(dfly_mtp_fusion="fuse012", dfly_sample_from_anchor=True,
++                    dfly_enable_hidden_correction=False, dfly_use_mtp_fuse012=True,
++                    dfly_confidence_head_with_lc=True, dfly_enable_confidence_head=True,
++                    dfly_logit_correction_rank=128, dfly_logit_correction_num_slots=7,
++                    dfly_attn_causal=True, dfly_block_size=8, dfly_has_own_lm_head=False,
++                    dfly_logit_correction_intermediate_size=3072)
++                bad = [k for k, v in required.items() if raw.get(k) != v]
++                if bad:
++                    raise ValueError(f"Unsupported DFly2.1 settings: {bad}")
++                hc_inter = int(raw["dfly_logit_correction_intermediate_size"])
+             draft = DFlyConfig(
++                logit_rank=int(raw["dfly_logit_correction_rank"]) if lc else 0,
++                correction_slots=int(raw["dfly_logit_correction_num_slots"]) if lc else 0,
+                 layers=dfly_layers,
+                 intermediate_size=dfly_inter,
+                 hidden_correction_intermediate_size=hc_inter,
+--- a/hyperflare_recipes/recipes/hy4_flash/dfly.py
++++ b/hyperflare_recipes/recipes/hy4_flash/dfly.py
+@@ -131,6 +131,7 @@
+         device: torch.device,
+         *,
+         shard,
++        correction_rank=0,
+     ) -> DFlyScratch:
+         tokens = batch * width
+         vocab_start, vocab_end = shard.padded_partition(VOCABULARY, alignment=64); local_vocab = vocab_end - vocab_start
+@@ -163,7 +164,7 @@
+             hc_concat=zeros(batch, 2 * HIDDEN_SIZE),
+             hc_gate_up=zeros(batch, 2 * hc_intermediate_size),
+             hc_inter=zeros(batch, hc_intermediate_size),
+-            hc_out=zeros(batch, HIDDEN_SIZE),
++            hc_out=zeros(batch, correction_rank or HIDDEN_SIZE),
+             step_hidden=zeros(batch, HIDDEN_SIZE),
+             step_local_logits=zeros(batch, local_vocab, dtype=torch.bfloat16),
+             step_logits=zeros(batch, VOCABULARY, dtype=torch.bfloat16),
+@@ -467,7 +468,7 @@
+             draft_cfg.hidden_correction_intermediate_size,
+             self.topk,
+             device,
+-            shard=weights.shard,
++            shard=weights.shard, correction_rank=draft_cfg.logit_rank,
+         )
+         self.rotary = InterleavedMRoPE(weights.config, device)
+         self.causal_mask = torch.tril(torch.ones((width, width), dtype=torch.bool, device=device))
+@@ -551,6 +552,18 @@
+             activation_mode=dense_mode,
+         ).functional(session=session)
+         self.mtp_gate = draft_w.mtp_gate
++        self.lc = draft_cfg.logit_rank != 0
++        if self.lc:
++            if width - 1 > draft_cfg.correction_slots or draft_w.lc_scale.shape != (7,) or draft_w.lc_out.shape != (VOCABULARY,128):
++                raise ValueError("Invalid DFly2.1 correction dimensions")
++            self.mtp_gate1, self.mtp_gate2 = draft_w.mtp_gate1, draft_w.mtp_gate2
++            self.lc_scale = draft_w.lc_scale
++            self.conf_w, self.conf_b = draft_w.confidence_weight, draft_w.confidence_bias
++            self.lc_out = prepare_projection(
++                self.scratch.hc_out, draft_w.lc_out, self.scratch.step_logits,
++                session=session, name=f"{name}.lc_out", workspace=workspace,
++                activation_mode="a16",
++            ).functional(session=session)
+
+         self.layers = tuple(
+             PreparedDFlyLayer(
+@@ -662,11 +675,10 @@
+         block_ids[:, 0].copy_(anchor_tokens.clamp(0, VOCABULARY - 1))
+         embeds = self.block_embed(token_ids=block_ids.reshape(-1)).view(b, w, HIDDEN_SIZE)
+
+-        # Fuse anchor embedding with target_hidden at slot 0.
++        # The same projected anchor conditions slots 0, 1 and 2 in DFly2.1.
+         anchors = embeds[:, 0].contiguous()
+         cat = torch.cat((self.mtp_enorm(anchors), self.mtp_hnorm(target_hidden)), dim=-1).contiguous()
+-        fused_anchor = anchors + self.mtp_gate * self.mtp_eh_proj(cat)
+-        embeds = torch.cat((fused_anchor.unsqueeze(1), embeds[:, 1:]), dim=1).reshape(b * w, HIDDEN_SIZE).contiguous()
++        embeds = self.fuse_slots(embeds, self.mtp_eh_proj(cat)).reshape(b * w, HIDDEN_SIZE).contiguous()
+
+         cols = torch.arange(w, dtype=torch.int64, device=device)[None, :]
+         logical_pos = before[:, None] + cols  # [B, W]
+@@ -687,13 +699,30 @@
+
+         return self.final_norm(hidden).view(b, w, HIDDEN_SIZE)
+
+-    def step_logits(self, slot_hidden: torch.Tensor, prev_tokens: torch.Tensor) -> torch.Tensor:
+-        """Apply DFly2 hidden correction conditioned on ``prev_tokens`` and project through shared lm_head."""
++    def fuse_slots(self, embeds, fused):
++        gates = (self.mtp_gate, self.mtp_gate1, self.mtp_gate2) if self.lc else (self.mtp_gate,)
++        count = min(len(gates), self.width)
++        first = [embeds[:, i] + gates[i] * fused for i in range(count)]
++        return torch.cat((torch.stack(first, dim=1), embeds[:, count:]), dim=1)
++
++    def proposal_hidden(self, block, step):
++        # Verification still has W columns. The causal draft reads W-1 columns from the anchor.
++        return block[:, step if self.lc else step + 1].contiguous()
++
++    def step_logits(self, slot_hidden, prev_tokens, step):
+         prev_embed = self.step_embed(token_ids=prev_tokens.clamp(0, VOCABULARY - 1))
+         combined = torch.cat((self.hc_hidden_norm(slot_hidden), self.hc_embed_norm(prev_embed)), dim=-1).contiguous()
+         gate, up = self.hc_gate_up(combined).chunk(2, dim=-1)
+-        corrected = slot_hidden + self.hc_down((F.silu(gate) * up).contiguous())
+-        return self.head(corrected)
++        aux = self.hc_down((F.silu(gate) * up).contiguous())
++        if not self.lc:
++            return self.head(slot_hidden + aux), None
++        low = aux * self.lc_scale[step].to(aux.dtype)
++        base = self.head(slot_hidden)
++        delta = self.lc_out(low)
++        joint = torch.cat((slot_hidden, low), dim=-1)
++        score = (joint.float() * self.conf_w.float()).sum(dim=-1) + self.conf_b.float()
++        confidence = torch.sigmoid(score.to(self.conf_w.dtype).float())
++        return base.float() + delta.float(), confidence
+
+
+ class PreparedDFlySpeculativeRound:
+@@ -827,6 +856,16 @@
+             workspace=None,
+         )
+         verify.prepare()
++        # Proposal support, sampled IDs and the final acceptance must agree on all
++        # ranks BEFORE consuming proposed tokens or writing KV and RNG state.
++        from hyperflare_recipes.components.parallel_draft import prepare_sampling_broadcasts
++        if o.weights.shard.world_size > 1 and o.vocabulary_runtime is None:
++            raise RuntimeError("DFly TP requires a sampling broadcast runtime")
++        prepare_sampling_broadcasts(
++            proposals, verify,
++            collectives=dict(vocabulary_runtime=o.vocabulary_runtime, coordinator=o.coordinator),
++            session=o.session, name=self.name,
++        )
+
+         commit = PreparedSpeculativeCommit(
+             o.requests,
+@@ -890,7 +929,8 @@
+             prev_tokens = torch.where(active, candidates[:, 0], 0)
+             sampled = torch.zeros(b, dtype=torch.int64, device=device)
+             for step, sampler in enumerate(proposals):
+-                step_logits = self.draft.step_logits(block_hidden[:, step + 1].contiguous(), prev_tokens)
++                hidden_step = self.draft.proposal_hidden(block_hidden, step)
++                step_logits, confidence = self.draft.step_logits(hidden_step, prev_tokens, step)
+                 scratch = {
+                     name: torch.empty(shape, dtype=dtype, device=device)
+                     for name, (shape, dtype) in sampler.layout.items()
+@@ -905,7 +945,11 @@
+                 )
+                 drafts[:, step].copy_(sampled)
+                 probabilities[:, step].copy_(step_probs[:, 0])
+-                valid[:, step].copy_(scratch["valid"][:, 0] & active & (step < limits - 1))
++                step_valid = scratch["valid"][:, 0] & active & (step < limits - 1)
++                # Confidence never overrides target verification or changes the sampling probabilities.
++                if confidence is not None:
++                    step_valid = step_valid & torch.isfinite(confidence)
++                valid[:, step].copy_(step_valid)
+                 prev_tokens = sampled.clone()
+             candidates[:, 1:].copy_(drafts)
+
+--- a/hyperflare_recipes/recipes/hy4_flash/weights.py
++++ b/hyperflare_recipes/recipes/hy4_flash/weights.py
+@@ -76,6 +76,7 @@
+     "layers", "final_norm", "mtp_enorm", "mtp_hnorm", "mtp_eh_proj", "mtp_gate",
+     "hc_hidden_norm", "hc_embed_norm", "hc_gate_up", "hc_down",
+     "confidence_weight", "confidence_bias", "draft_head",
++    "mtp_gate1", "mtp_gate2", "lc_out", "lc_scale",
+ ))
+ @dataclass(frozen=True)
+ class DFlyWeights:
+@@ -92,6 +93,10 @@
+     confidence_weight: torch.Tensor | None = None
+     confidence_bias: torch.Tensor | None = None
+     draft_head: object | None = None
++    mtp_gate1: torch.Tensor | None = None
++    mtp_gate2: torch.Tensor | None = None
++    lc_out: torch.Tensor | None = None
++    lc_scale: torch.Tensor | None = None
+
+
+ @weight_container(("embedding", "norm", "hc_head", "head", "layers", "draft", "vision"))
+@@ -770,20 +775,28 @@
+             if f"{dp}.confidence_head.proj.bias" in self._sources
+             else None
+         )
++        lc = self.config.draft.logit_rank != 0
++        cp = f"{dp}.logit_correction" if lc else f"{dp}.hidden_correction"
++        if lc and (conf_w is None or conf_w.shape != (1, 3200) or conf_b is None or conf_b.shape != (1,)):
++            raise ValueError("Invalid DFly2.1 confidence head")
+         return DFlyWeights(
++            mtp_gate1=self.load_tensor(f"{dp}.mtp_fusion.gate1") if lc else None,
++            mtp_gate2=self.load_tensor(f"{dp}.mtp_fusion.gate2") if lc else None,
++            lc_out=self.load_tensor(f"{cp}.out_proj.weight") if lc else None,
++            lc_scale=self.load_tensor(f"{cp}.slot_scale") if lc else None,
+             layers=layers,
+             final_norm=self.load_tensor(f"{dp}.final_norm.weight"),
+             mtp_enorm=self.load_tensor(f"{dp}.mtp_fusion.enorm.weight"),
+             mtp_hnorm=self.load_tensor(f"{dp}.mtp_fusion.hnorm.weight"),
+-            mtp_eh_proj=self._load_opt_mxfp8(f"{dp}.mtp_fusion.eh_proj", allow=allow),
++            mtp_eh_proj=self._load_opt_mxfp8(f"{dp}.mtp_fusion.eh_proj", allow=allow and not lc),
+             mtp_gate=self.load_tensor(f"{dp}.mtp_fusion.gate"),
+-            hc_hidden_norm=self.load_tensor(f"{dp}.hidden_correction.hidden_norm.weight"),
+-            hc_embed_norm=self.load_tensor(f"{dp}.hidden_correction.embed_norm.weight"),
++            hc_hidden_norm=self.load_tensor(f"{cp}.hidden_norm.weight"),
++            hc_embed_norm=self.load_tensor(f"{cp}.embed_norm.weight"),
+             hc_gate_up=self._load_opt_mxfp8_group(
+-                (f"{dp}.hidden_correction.gate_proj", f"{dp}.hidden_correction.up_proj"),
+-                allow=allow,
++                (f"{cp}.gate_proj", f"{cp}.up_proj"),
++                allow=allow and not lc,
+             ),
+-            hc_down=self._load_opt_mxfp8(f"{dp}.hidden_correction.down_proj", allow=allow),
++            hc_down=self._load_opt_mxfp8(f"{cp}.down_proj", allow=allow and not lc),
+             confidence_weight=conf_w,
+             confidence_bias=conf_b,
+         )

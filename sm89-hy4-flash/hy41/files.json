@@ -1,0 +1,18 @@
+{
+  "hyperflare_recipes/components/weights.py": [
+    "84a7fb528ae5ceb8a6dce5c293c6dc909e267360d650d91462f0f604a0e6d97e",
+    "f0c52e9be47cff4ed2aba0d27693af89761bbf41ba6a3e309ce39f596fba58d7"
+  ],
+  "hyperflare_recipes/recipes/hy4_flash/config.py": [
+    "7c083544c5f7a706930544aa214b72ecba62fffbe2c33f7adea3cbff4fa50908",
+    "2e841ca234d150d250ce8618342451a9b0afa9daf45dc8c25e7a9afc064daa01"
+  ],
+  "hyperflare_recipes/recipes/hy4_flash/dfly.py": [
+    "bfd7e09a2762f9ebe22f5d7550edbaf52e4e264398b49e7b28b98ec9d0f94324",
+    "21ba050c29b1429effee31d6056238e373b8001b8ca08a28ca109909b3e69a58"
+  ],
+  "hyperflare_recipes/recipes/hy4_flash/weights.py": [
+    "29463f8ff5acc3826a042c8f2495b4d3446e71220e54c06b0eaf8a18137bcc06",
+    "ce955aadc765afd09c4d9f5116dea7b64779efad5763938afda674b3c83e4edc"
+  ]
+}

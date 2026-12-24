@@ -4,7 +4,7 @@
 
 ## 准备环境
 
-在 Linux x86-64 上按[主机准备](../../QUICKSTART.md#准备主机)安装系统工具、CUDA Toolkit、Rust 和 Python 3.12。导出时独占两张卡，预检查要求每卡至少有 46 GiB 可用显存。编译期间每卡剩余显存一度降至约 150 MiB。先用 `nvidia-smi topo -m` 选卡，优先同一个 PCIe 交换机下的卡。两个方向都要支持 CUDA P2P。普通 24 GB 版无法运行这套配置。
+在 Linux x86-64 上按[主机准备](../../QUICKSTART.hy4.md#准备主机)安装系统工具、CUDA Toolkit、Rust 和 Python 3.12。导出时独占两张卡，预检查要求每卡至少有 46 GiB 可用显存。编译期间每卡剩余显存一度降至约 150 MiB。先用 `nvidia-smi topo -m` 选卡，优先同一个 PCIe 交换机下的卡。两个方向都要支持 CUDA P2P。普通 24 GB 版无法运行这套配置。
 
 建议主机内存 256 GiB 以上，同一块盘预留 1 TiB 给原始 FP8（约 267 GiB）、转换检查点、签名核心、临时文件和编译缓存。工作目录使用支持硬链接的本地文件系统。已有原始权重时，两条配方可以共用同一个只读的原始模型目录。转换目录、签名和缓存各自独立。
 
@@ -76,7 +76,7 @@ bash sm89-hy4-flash/tp2.sh up "$W" /models/Hy4-flash-FP8
 
 工作目录放在仓库外并设为 0700。第一次运行由原生扩展生成 Ed25519 私钥 `development-signing-key.pem`（0600）和只包含公钥及发布者信息的 `development-publisher.json`。导出使用本机私钥。检查和启动用公钥分别验证一份核心签名、一份部署签名及两个 rank 的签名。首次启动在目录内创建 `trust.toml`。无需作者私钥、GitHub 令牌或公用的核心摘要。
 
-`raw-core.txt` 指向签名核心。保留核心所有配套文件，单独复制 `model.safetensors` 无法恢复模型。私钥只在准备和签名时使用，离线保管后仍能执行 `check` 和 `serve`。重新执行 `setup`、`build` 或 `up` 时请先恢复同一密钥。丢失密钥时可以换一个空工作目录，从原始权重生成新密钥和核心。更多说明见[签名排障](../../QUICKSTART.md#本地签名与排障)。
+`raw-core.txt` 指向签名核心。保留核心所有配套文件，单独复制 `model.safetensors` 无法恢复模型。私钥只在准备和签名时使用，离线保管后仍能执行 `check` 和 `serve`。重新执行 `setup`、`build` 或 `up` 时请先恢复同一密钥。丢失密钥时可以换一个空工作目录，从原始权重生成新密钥和核心。更多说明见[签名排障](../../QUICKSTART.hy4.md#本地签名与排障)。
 
 ## 转换与导出参数
 

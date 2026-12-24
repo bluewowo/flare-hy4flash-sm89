@@ -1,16 +1,16 @@
-# 在四张 RTX 4090 上启动 Hy4-Flash FP8
+# 从 BF16 权重部署 Hy4.1-Flash TP4
 
-使用两张卡的读者可以先按本页安装系统工具，然后转到[TP2 MXFP4 四路部署](sm89-hy4-flash/docs/PART1_TP2_MXFP4.md#从零启动)。
-
-本指南从腾讯 FP8 原始权重构建一个 **TP4、八路文本并发** 的 Flare 服务。已有本仓库生成的工作目录可直接跳到[重启服务](#重启服务)。使用上游预制核心或 Orbit 集群的读者请看 [Flare serving quickstart](QUICKSTART.upstream.md)。
+[返回首页](README.md) · [实现和测试](sm89-hy4-flash/docs/HY41_TP4.md) · [Hy4 四卡](QUICKSTART.hy4.md) · [Hy4 双卡](sm89-hy4-flash/docs/PART1_TP2_MXFP4.md)
 
 ## 准备主机
 
-需要单台 Linux x86-64 主机，四张 **48 GB 版** RTX 4090，每张启动前至少空闲 46 GiB。四卡必须能相互直接访问显存。脚本在导出前检查 12 个有向 CUDA P2P 连接。普通 24 GB 版不满足显存要求。
+在 Linux x86-64 上使用四张 SM89 RTX 4090 48 GB。每张 GPU 报告的物理显存至少 47 GiB。导出前清空计算进程，确保每卡空闲至少 46 GiB，12 个有向 CUDA P2P 连接全部可用。24 GB 版不适用。导出时禁止其他任务抢占这些卡。
 
-**导出前请清空所选显卡上的其他计算进程。** 46 GiB 是预检查的最低值。实际编译时还会使用额外显存，双卡导出时曾观察到每卡仅剩约 150 MiB。请关闭会自动抢回显卡的后台任务，直至服务启动。
-
-建议准备 256 GiB 以上主机内存及 1 TiB 可用 SSD。容量估算包含约 267 GiB 原始权重、215 GiB 转换检查点、222 GiB 核心，以及编译缓存和导出期间的临时分片。工作目录内的文件系统须支持硬链接。
+| 资源 | 预算 |
+| --- | --- |
+| 本地存储 | BF16 原版约 410.29 GiB，转换检查点约 219.08 GiB，核心约 225.8 GiB。全部放在本地建议预留 1.2 TiB，已有独立只读权重盘时本地建议预留 700 GiB。工作区放在支持硬链接的本地文件系统。 |
+| 主机内存 | 建议至少 256 GiB，编译和导出要留余量。测试主机约 2 TiB，未验证最低内存。Engram 表约 60.85 GiB，前缀缓存预算 64G，图像和嵌入放置另占约 4.73 GiB。 |
+| 网络 | 需要访问 GitHub 及子模块、PyPI、PyTorch CUDA wheel 源、Rust 依赖源、ModelScope。已有 BF16 完整目录可跳过模型下载。 |
 
 本次测试使用 Ubuntu 24.04、NVIDIA 驱动 595.71.05、CUDA Toolkit 13.0、Python 3.12 和 Rust 1.94.1。请先安装驱动、完整 CUDA Toolkit 和 rustup。下面的命令用于在 Ubuntu 24.04 上安装其余构建工具。
 
@@ -41,121 +41,95 @@ df -h "$HOME"
 
 请确认 PCI 设备标识。导出补丁识别的 RTX 4090 设备 ID 为 `0x2684`（`nvidia-smi --query-gpu=pci.device_id --format=csv` 显示 `0x268410DE`）。拓扑图只描述物理连接，导出前还需通过 CUDA 双向 P2P 检查。主机实测允许充足的锁页内存。若出现锁页失败，请联系管理员核对账户与服务的 memlock 限制。
 
-## 选择权重来源
+## 从零启动
 
-先克隆代码并选择四张卡。请使用 `git clone` 并保留 `.git`。首次构建会检查仓库根目录，从当前提交提取运行时源码。GitHub 的 Download ZIP 缺少提交信息，无法执行此步骤。工作目录应放在仓库外，首次运行时让脚本创建。若预先建好该目录，请确认其所有者为当前用户且权限为 0700。
+全程使用同一普通用户。保留 Git 元数据，运行时源码从 `git archive HEAD` 展开。请单独创建工作区，避免与 Hy4 TP2、TP4 或另一台主机的产物混用。仓库、模型和工作区互不嵌套，工作区路径不要包含空格和冒号。
 
 ```bash
 git clone https://github.com/bluewowo/flare-hy4flash-sm89.git
 cd flare-hy4flash-sm89
+git rev-parse HEAD
 export CUDA_VISIBLE_DEVICES=0,1,2,3
+W="$HOME/hy41-tp4"
+bash sm89-hy4-flash/hy41.sh up "$W"
 ```
 
-首次使用建议在启动前先做[本地签名检查](#本地签名与排障)，其中的 `setup` 不下载模型。已启动服务的用户无需重复安装。
-
-下列两种启动方式任选一种。首次构建都需要联网获取 GitHub、Cargo、PyPI 和 PyTorch 的依赖。
-
-**自动下载**　脚本下载[腾讯 Hy4-flash-FP8 固定修订](https://huggingface.co/tencent/Hy4-flash-FP8/tree/c658d020bd502f2d388328caf73dbda42668de54)。按模型许可要求准备下载权限。
+首次运行脚本创建权限为 0700 的工作目录和相邻的 `$HOME/hy41-tp4.bf16` 下载目录。脚本按固定修订获取 [Tencent-Hunyuan/Hy4.1-flash](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash)，复用大小一致的文件。已有完整目录时用以下命令替换上面的最后一条。这样不会往源目录下载文件。
 
 ```bash
-bash sm89-hy4-flash/tp4.sh up "$HOME/hy4-tp4"
+bash sm89-hy4-flash/hy41.sh up "$W" /models/Hy4.1-flash
 ```
 
-**本地权重**　将最后一个参数替换为含 `model.safetensors.index.json`、148 个权重分片、配置、分词器和聊天模板的官方 FP8 目录。本仓库的四卡实测使用这种方式。
+`up` 自动完成构建和前台服务。只生成核心时将 `up` 换成 `build`。首次构建时间取决于网络、CPU、磁盘和编译缓存。编译前向时可能数十分钟不刷新日志。检查进程 CPU 时间、缓存目录增长、显存和磁盘后再判断是否卡住。
+
+## 分步执行
+
+以下命令与一键入口使用同一流程。先执行上面的 clone、cd 和环境设置，再按需选择。准备完毕后可以让源目录离线。
 
 ```bash
-bash sm89-hy4-flash/tp4.sh up "$HOME/hy4-tp4" /models/Hy4-flash-FP8
+set -euo pipefail
+H=sm89-hy4-flash/hy41.sh
+W="$HOME/hy41-tp4"
+S="$W.bf16"
+export CUDA_VISIBLE_DEVICES=0,1,2,3
+bash "$H" setup "$W"
+bash "$H" gpu "$W"
+# 已有完整快照时设置 S 为该路径，跳过 download
+bash "$H" download "$W" "$S"
+bash "$H" source "$W" "$S"
+bash "$H" prepare "$W" "$S"
+bash "$H" offline "$W"
+bash "$H" build "$W" "$S"
+bash "$H" check "$W"
+bash "$H" audit "$W"
+bash "$H" serve "$W"
 ```
 
-## 本地签名与排障
-
-在执行 `up` 前，可先在仓库根目录执行下列命令。双卡用户将 `tp4.sh` 和 `hy4-tp4` 同时换成 `tp2.sh` 和 `hy4-tp2`。
-
-```bash
-W="$HOME/hy4-tp4"
-bash sm89-hy4-flash/tp4.sh setup "$W"
-stat -c '%a %n' "$W" "$W/development-signing-key.pem" "$W/development-publisher.json"
-```
-
-首次构建会拉取固定版本的依赖并编译。预期工作目录为 700，私钥为 600，终端只显示公钥指纹。再次执行同一命令，指纹应一致。构建完成后可用 `check` 检查签名和配套文件。使用 `serve` 只需要公钥配置、引擎和已构建的运行文件，保留工作目录结构及配套环境。服务在工作目录内记录 `trust.toml`，不会要求在 GitHub 上登记签名。只运行自己构建的工作目录。
-
-| 现象 | 处理方法 |
+| 步骤 | 成功标志 |
 | --- | --- |
-| 缺少 Git 元数据，无法执行 `git archive` | 用 `git clone` 获取仓库，保留 `.git`。新建独立工作目录，不在仓库内构建。 |
-| 依赖下载超时 | 检查 GitHub、子模块、Cargo、PyPI、PyTorch 的网络访问。恢复后重跑同一命令。无需提供作者凭据。 |
-| 工作目录或私钥权限过宽 | 确认是自己的本地目录及常规文件后执行 `chmod 700 "$W"` 和 `chmod 600 "$W/development-signing-key.pem"`。 |
-| 私钥缺失或公私钥不匹配 | 需要重新构建时从安全备份恢复原配对文件。只有私钥缺失且已有完整核心时，可用 `check` 和 `serve`。无法恢复时换空目录重新构建，保留原目录。 |
-| 签名、rank、显存映射或文件检查失败 | 核对所用脚本、工作目录、核心和发布者是否属于同一次部署。不要替换公钥、禁用验签或套用示例哈希。 |
-| 源码构建的 `flare --version` 显示 `0.0.0` | 这是本仓库 CLI 的 Cargo 包版本。用 `git rev-parse HEAD` 记录实际源码提交和对应工作目录。 |
-
-私钥和信任文件不得随项目发布。每个工作目录内独立生成本地 Ed25519 密钥，模板、索引和权重本身不含作者私钥。建议对需要保留的私钥做离线加密备份。
-
-### 可选的完整源文件校验
-
-脚本会检查七份元数据的 SHA-256、分片头和张量索引。若需排查大文件损坏，可以用[固定修订的校验清单](sm89-hy4-flash/config/tencent-fp8.sha256)逐字节检查所有 148 个分片。这会读取约 267 GiB。自动下载时把路径改为工作目录内的 `official`。
-
-```bash
-list="$PWD/sm89-hy4-flash/config/tencent-fp8.sha256"
-(cd /models/Hy4-flash-FP8 && sha256sum --check --quiet "$list")
-```
-
-## 判断构建进度
-
-`up` 在前台运行。脚本安装独立 Python 环境，按[固定提交与补丁清单](sm89-hy4-flash/docs/PART2_TP4_FP8.md#自动完成的构建与补丁)构建本机引擎。它会自动完成以下工作，无需手工执行中间脚本。
-
-| 日志或文件 | 如何判断 |
-| --- | --- |
-| `Checked 2199 indexed tensors in 148 files` | 原始索引与分片中的张量名一致 |
-| `Checked 127991 indexed tensors in 49 files` | 普通张量、41 层路由专家、四张 Engram 表已转换 |
-| `Construct graph catalog` | 每卡应有 50 个规格，包含八路的三种验证宽度 |
-| `Compile model forwards` | 四卡实测约 21 分钟。这时 GPU 利用率可能很低，可看下方的缓存更新时间 |
-| `Verified 6 signatures` | 已验证核心、部署及四个 rank 的签名。原始核心和优化核心都要验证 |
-| `Start server` | 等待本机模型接口可用，再发请求 |
-
-编译较久时，在第二个终端查看最近写入的文件。
-
-```bash
-find "$HOME/hy4-tp4/kernel-cache" -type f -printf '%T+ %p\n' | sort -r | head
-```
-
-若中断，先排除报错，再用原参数和工作目录重试。转换器会检查已有分片。若 `raw-core.txt` 已记录通过验签的原始核心，后处理可以从这里继续。**不要删除私钥、编辑签名或复制他人的映射文件。** 更换权重或补丁版本时请使用新的工作目录。详见[本机签名和信任](sm89-hy4-flash/docs/PART2_TP4_FP8.md#本机签名和信任)。
+| setup | 独立 Python 3.12 虚拟环境，Flare、原生导出器、四个配方模块和发布者检查通过。使用固定的依赖提交与补丁。 |
+| gpu | 识别四张卡，检查 SM89、显存和互访。CUDA 逻辑卡 0 至 3 按所选的物理卡顺序映射。 |
+| source | 152 项文件、132 个权重分片、440,545,610,156 字节。核对大小和索引引用，不对全部权重做密码学哈希。 |
+| prepare | CPU 转换 41 层专家和四张 Engram 表，生成 `k128/ready.json`，索引指向 91 个权重分片、127,842 个张量。 |
+| offline | 检查 liburing、检查点分片及形状。CPU 验证第 36 层四个 rank 的 512 个专家切片和 DFly2.1 校正逻辑。 |
+| build | 四卡编译、捕获、优化后重新签名。入口为 `cores/optimized/model.safetensors`，保留整个配套目录。 |
+| check 与 audit | 校验本地公钥、六份签名、四卡、八路、验证宽度 1 至 5、放置文件。audit 另列出实际预填充内核。 |
+| serve | 启动本机 Flare。`/v1/models` 应报告 `Hy4-Flash`、`max_concurrency=8` 和 `prefill_chunk_size=8192`。 |
 
 ## 验收服务
 
-保持服务终端运行。在同一主机另开终端，进入克隆的仓库目录。
+调度、工具、图片和检索需要单独验证。在另一个终端进入仓库根目录，保持同样的端口设置。先用[聊天示例](README.md#发送第一条请求)确认基本输出。压测时停止其他客户端。
 
 ```bash
+W="$HOME/hy41-tp4"
+H=sm89-hy4-flash/hy41.sh
 curl -fsS http://127.0.0.1:8075/v1/models
-bash sm89-hy4-flash/tp4.sh check "$HOME/hy4-tp4"
+bash "$H" bench "$W"
+bash "$H" mixed "$W"
+bash "$H" long "$W"
 ```
 
-模型列表应包含 `id=Hy4-Flash`、`flare.max_concurrency=8`、`flare.prefill_chunk_size=8192`。读取本机的 `max_model_len` 并为输出预留空间，所有活跃请求共享 GPU KV 池。接下来可[发送第一条聊天请求](README.md#发送第一条请求)。
+`bench` 要看到 `C=8 active_peak=8`、红蓝图片、工具参数和长文检索通过。`mixed` 在 8 个槽位上动态补入 48 个 High 请求。`long` 按实际共享容量估算接近上限的单条输入。给输出留足空间，不能将共享容量乘以 8。三种测试都只请求本机。
 
-在服务空闲时执行以下任一验收命令。长文版包含短测，并追加五档检索。
+## 本地签名与排障
 
-```bash
-bash sm89-hy4-flash/tp4.sh bench "$HOME/hy4-tp4"
-```
+第一次 setup 在工作区内生成独立的 Ed25519 开发密钥。导出器签署核心、部署和四个 rank。图优化程序更新可执行数据、清单及相关摘要，并由同一发布者重新签名。启动前从本机发布者公钥计算指纹，CLI 仅对该工作区的本地开发发布者传入对应授权。`--bypass-performance-check` 用于自定义 SM89 性能资格检查，脚本仍会验签。
 
-```bash
-TP4_BENCH_LONG=1 bash sm89-hy4-flash/tp4.sh bench "$HOME/hy4-tp4"
-```
-
-核对 `C=8 active_peak=8`、`Vision passed red`、`Vision passed blue` 和 `Tool schema passed`。长文版还应报告 `Long retrieval passed`。吞吐与延迟的计算方式见[性能实测](README.md#性能实测)。
+- **需要备份**　`development-signing-key.pem` 只供本机准备与重签。离线安全保存，权限 0600。`development-publisher.json` 为配套公钥。`trust.toml` 是本机信任状态。不要把工作目录打包上传，不需要其他用户的任何密钥。
+- **缺一半密钥或指纹不匹配**　停止构建，恢复原配对，或用新的空工作区重新生成。不要替换清单指纹或开启全局信任。仅运行已签名核心时，`serve`、`check` 和 `audit` 不读取私钥。`up`、`build` 和 `setup` 需要原配对。
+- **下载中断**　重跑同一命令，完整文件跳过，临时分片重下。已有错误大小的文件请先检查源修订，单独移走损坏项。仅有权重分片而缺分词器、模板、配置或 assets 时也会被拒绝。
+- **转换中断**　保留相同源和工作目录，重跑 prepare。脚本对照 `k128/origin.json`，检查已完成的分层文件。出现路径、版本或形状不符时，换独立空目录，不要伪造完成标记。
+- **编译或导出中断**　先确认没有残留进程占卡。保留同一工作区重跑 build。若已发布多个原始核心、磁盘不足或编译产物来源不明，先备份，再用干净工作区构建。不要删除正在服务的核心或共享硬链接。
+- **补丁冲突**　确认使用完整 Git clone、相同提交和空工作区。不要把其他 Flare 发行包、FlashInfer wheel 或旧模型检查点混进此目录。
+- **启动失败**　检查 `bin/flare.placement.json` 与本地核心能否通过 check。若 P2P、显存或锁页资源不足，先解决硬件和系统限制。模型 ID 相同也可能连到了另一套 Hy4 服务，请核对命令行中的核心路径。
 
 ## 重启服务
 
-在服务终端按 Ctrl+C 停止。再次运行时使用创建核心的用户、同一工作目录和相同 GPU 顺序。`serve` 加载已有核心，省去权重转换和导出。
+先停止提交请求，确认 `/metrics` 的 `flare_active_requests` 和 `flare_pending_requests` 都为 0。在服务终端按 Ctrl+C，等待进程退出。启动时保持原路径和卡序，直接复用已验签的核心。
 
 ```bash
-CUDA_VISIBLE_DEVICES=0,1,2,3 bash sm89-hy4-flash/tp4.sh serve "$HOME/hy4-tp4"
+export CUDA_VISIBLE_DEVICES=0,1,2,3
+bash sm89-hy4-flash/hy41.sh serve "$HOME/hy41-tp4"
 ```
 
-默认只监听本机回环地址。需要局域网访问时，先通过防火墙或鉴权网关限制访问来源。停止现有实例后，可按需设置绑定地址和端口。以下示例监听所有 IPv4 接口。
-
-```bash
-CUDA_VISIBLE_DEVICES=0,1,2,3 FLARE_HOST=0.0.0.0 FLARE_PORT=8075 \
-  bash sm89-hy4-flash/tp4.sh serve "$HOME/hy4-tp4"
-```
-
-客户端使用服务器局域网地址和 `/v1` 路径。修改端口后，验收终端也要设置对应的 `FLARE_PORT`。日常使用无需共享工作目录或传递签名私钥。
+默认只监听回环地址。需要局域网访问时可在受控网络上设置 `FLARE_HOST` 和 `FLARE_PORT`，例如将监听地址改成本机内网地址。若希望从同机运行测试，请保留回环地址可达。跨机器或不可信网络访问时应在服务前配置认证与访问控制。

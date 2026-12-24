@@ -235,6 +235,7 @@ def optimize_core(
     skip_ref_text_check: bool = False,
     cuda_device: int = 0,
     proto_dir: Path | None = None,
+    simt_small_projection: bool = False,
 ) -> Path:
     from ignition.signing import load_key  # noqa: WPS433
 
@@ -578,10 +579,11 @@ def optimize_core(
                         # tensor-core router puts logits before its split-K scratch.
                         router = syms[i - 3]
                         logits = router_output_index(router)
+                        simt_small = simt_small_projection and "blockscaled_mxfp8_simt_gemvSmallNMxfp8GemvKernel_object" in syms[i-1]
                         if (
                             i >= 4 and logits is not None
                             and syms[i - 2] == "_route_topk_kernel"
-                            and "MultiRowTCGemvKernel" in syms[i - 1]
+                            and ("MultiRowTCGemvKernel" in syms[i - 1] or simt_small)
                             and ptr(i - 3) == ptr(i - 1)
                             and ptr(i - 3, logits) == ptr(i - 2)
                         ):
@@ -593,6 +595,14 @@ def optimize_core(
                             assert abs(address(i-2, 1) - address(i-2, 0)) < 1024 * 1024
                             assert list(ns[i-2].kernel.grid) == [3, 1, 1]
                             proj = ns[i-1].kernel
+                            if simt_small:
+                                # _mxfp8_simt_gemv.py SmallNMxfp8GemvKernel, no split-K.
+                                # One output only, three rows of 1536 BF16 channels into FC1.
+                                assert len(args(i-1)) == 7 and list(proj.grid) == [384, 1, 1]
+                                assert address(i-1, 4) == 3 and address(i-1, 5) == 3072
+                                assert ptr(i-1, 3) == ptr(i, 0)
+                                assert ptr(i-2, 2) == ptr(i, 1)
+                                assert logits == 3 and list(ns[i-3].kernel.grid) == [512, 1, 1]
                             splits = proj.grid[1]
                             writes = [(address(i-1, 3), 3 * 1536 * 2)]
                             if splits > 1:
@@ -733,6 +743,7 @@ def main():
     parser.add_argument("--skip-ref-text-check", action="store_true", help="Allow DSA replacement even if Triton minor version changed .text")
     parser.add_argument("--cuda-device", type=int, default=0, help="CUDA device index for compiling persistent DSA cubin")
     parser.add_argument("--proto-dir", type=Path, default=None, help="Directory containing core.proto & runtime_core.proto")
+    parser.add_argument("--simt-small-projection", action="store_true", help="Validate the three-row SIMT projection for router overlap")
     args = parser.parse_args()
 
     optimize_core(
@@ -747,6 +758,7 @@ def main():
         skip_ref_text_check=args.skip_ref_text_check,
         cuda_device=args.cuda_device,
         proto_dir=args.proto_dir,
+        simt_small_projection=args.simt_small_projection,
     )
 
 

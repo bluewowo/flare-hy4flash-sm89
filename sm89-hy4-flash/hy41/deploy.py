@@ -1,0 +1,102 @@
+"""Prepare a locally signed Hy4.1 core with all five DFly2.1 verification widths."""
+
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from tp4 import CONFIG, KEY, PROFILE, SCRIPTS, preflight, require, run
+from tp4 import verify as verify_tp4
+from verify_input import check_ready
+
+HERE = Path(__file__).resolve().parent
+
+
+def verify(work, path):
+    return verify_tp4(work, path, max_width=5)
+
+
+def build(work):
+    out = work / "cores" / "optimized"
+    placement = work / "bin/flare.placement.json"
+    if not out.exists():
+        raw_file = work / "raw-core.txt"
+        if not raw_file.exists():
+            ckpt = Path(os.environ["CKPT"]).resolve()
+
+            check_ready(ckpt)
+            os.environ.update(CKPT=str(ckpt), CFG=str(work / CONFIG))
+            run("bash", HERE / "export.sh", "--speculative-token-capacity", "48")
+            candidates = list((work / "cores/models").glob("*/*/model.safetensors"))
+            require(len(candidates) == 1, f"Expected one exported core in {work / 'cores/models'}")
+            verify(work, candidates[0])
+            raw_file.write_text(str(candidates[0]))
+        raw = Path(raw_file.read_text().strip())
+        require(raw.resolve().is_relative_to((work / "cores/models").resolve()), "Unexpected raw core path")
+        verify(work, raw)
+        with tempfile.TemporaryDirectory(prefix="patch-", dir=work / "cores") as tmp:
+            target = Path(tmp) / "signed"
+            run(
+                sys.executable,
+                SCRIPTS / "optimize_tp4_core.py",
+                "--simt-small-projection",
+                "--core",
+                raw,
+                "--out",
+                target,
+                "--signing-key",
+                work / KEY,
+                "--flashinfer",
+                work / "src/flashinfer",
+            )
+            verify(work, target / "model.safetensors")
+            target.rename(out)
+    verify(work, out / "model.safetensors")
+    run(
+        sys.executable,
+        SCRIPTS / "generate_tp4_placement.py",
+        "--core",
+        out / "model.safetensors",
+        "--profile",
+        "v2-dma",
+        "--output",
+        placement.with_suffix(".tmp"),
+    )
+    placement.with_suffix(".tmp").replace(placement)
+    print("Prepared", out)
+
+
+def main(action):
+    work = Path(os.environ["WORK_DIR"]).resolve()
+    if action == "gpu":
+        return preflight(4)
+    if action in ("up", "build"):
+        if not (work / "cores/optimized").exists():
+            preflight(4)
+        build(work)
+        if action == "build":
+            return
+    core = work / "cores/optimized/model.safetensors"
+    print("Using", core, flush=True)
+    verify(work, core)
+    placement = work / "bin/flare.placement.json"
+    from generate_tp4_placement import generate_placement
+
+    rules = json.loads(placement.read_text())
+    require(rules == generate_placement(core, "v2-dma"), "Placement differs from this local core")
+    require({r.get("rank") for r in rules if "rank" in r} == set(range(4)), "Incomplete TP4 placement")
+    os.environ.update(
+        FLARE_BIN=str(work / "bin/flare"),
+        CONFIG=str(work / CONFIG),
+        PUBLISHER=str(work / PROFILE),
+        TRUST_STORE=str(work / "trust.toml"),
+        FLARE_HOST=os.getenv("FLARE_HOST", "127.0.0.1"),
+    )
+    args = ["bash", str(SCRIPTS / "serve_tp4_fp8.sh"), str(core), "--custom-profile"]
+    if action == "check":
+        args.append("--check")
+    os.execvp("bash", args)
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])

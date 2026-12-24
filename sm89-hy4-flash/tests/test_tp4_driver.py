@@ -78,13 +78,13 @@ def test_signature_and_graph_contract(tmp_path, tp):
         header = json.dumps({"flare.manifest": {"data_offsets": [0, len(body)]}}).encode()
         path.write_bytes(struct.pack("<Q", len(header)) + header + body)
 
-    def sign(max_active):
+    def sign(max_active, width=3):
         del m.ranks[:], dep.ranks[:], core.deployments[:], m.deployments[:]
         for i in range(tp):
             rank = c.RankBody(rank=i)
             rank.execution.max_active = max_active
             batches = (1, 2, 4) if tp == 2 else (1, 2, 4, 6, 8)
-            names = [f"speculative{b}x{w}" for b in batches for w in (1, 2, 3)]
+            names = [f"speculative{b}x{w}" for b in batches for w in range(1, width + 1)]
             names += [f"{op}{b}" for op in ("resume", "init", "restore", "snapshot") for b in batches]
             names += [f"prefill{n}" for n in (128, 256, 512, *range(1024, 8193, 1024))]
             for name in names + ["vision256", "vision1024", "vision4096", "vision16384"]:
@@ -103,6 +103,11 @@ def test_signature_and_graph_contract(tmp_path, tp):
     assert tp4.verify(tmp_path, path, tp) == m.signer.hex()
     with pytest.raises(ValueError, match="deployment"):
         tp4.verify(tmp_path, path, 6 - tp)
+    if tp == 4:
+        with pytest.raises(ValueError, match="Missing graphs"):
+            tp4.verify(tmp_path, path, max_width=5)
+        sign(8, width=5)
+        assert tp4.verify(tmp_path, path, max_width=5) == m.signer.hex()
     wrong = dict(profile, public_key=list(bytes(32)))
     (tmp_path / tp4.PROFILE).write_text(json.dumps([wrong]))
     with pytest.raises(ValueError, match="local publisher"):
