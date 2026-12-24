@@ -1,4 +1,4 @@
-"""Exercise TP4 admission checks without allocating GPUs or loading weights."""
+"""Exercise both SM89 deployment paths without allocating GPUs or loading weights."""
 import json
 import shutil
 import struct
@@ -50,7 +50,8 @@ def test_native_publisher_round_trip(tmp_path):
 
 
 @pytest.mark.skipif(not shutil.which("protoc"), reason="requires protobuf-compiler")
-def test_signature_and_graph_contract(tmp_path):
+@pytest.mark.parametrize("tp", [2, 4])
+def test_signature_and_graph_contract(tmp_path, tp):
     pytest.importorskip("google.protobuf")
     pytest.importorskip("cryptography")
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -67,7 +68,9 @@ def test_signature_and_graph_contract(tmp_path):
     (tmp_path / tp4.PROFILE).write_text(json.dumps([profile]))
     m = c.ProtectedCore(version=2, signer=digest(pub), core_id=digest(b"sample"))
     core = c.CoreBody(core_id=m.core_id)
-    dep = c.DeploymentBody()
+    core.publisher.namespace = "local-development"
+    core.publisher.development = True
+    dep = c.DeploymentBody(tensor_parallel=tp, architecture=[8, 9])
     path = tmp_path / "sample.safetensors"
 
     def write():
@@ -77,10 +80,10 @@ def test_signature_and_graph_contract(tmp_path):
 
     def sign(max_active):
         del m.ranks[:], dep.ranks[:], core.deployments[:], m.deployments[:]
-        for i in range(4):
+        for i in range(tp):
             rank = c.RankBody(rank=i)
             rank.execution.max_active = max_active
-            batches = (1, 2, 4, 6, 8)
+            batches = (1, 2, 4) if tp == 2 else (1, 2, 4, 6, 8)
             names = [f"speculative{b}x{w}" for b in batches for w in (1, 2, 3)]
             names += [f"{op}{b}" for op in ("resume", "init", "restore", "snapshot") for b in batches]
             names += [f"prefill{n}" for n in (128, 256, 512, *range(1024, 8193, 1024))]
@@ -88,7 +91,7 @@ def test_signature_and_graph_contract(tmp_path):
                 rank.graphs.add(name=name)
             sr = m.ranks.add(rank=i, body=rank.SerializeToString())
             sr.signature = key.sign(sig_msg(m, 3, i, sr.body))
-            dep.ranks.add(body_digest=digest(sr.body))
+            dep.ranks.add(rank=i, body_digest=digest(sr.body))
         d = m.deployments.add(body=dep.SerializeToString())
         d.signature = key.sign(sig_msg(m, 2, 0, d.body))
         core.deployments.add(body_digest=digest(d.body))
@@ -96,15 +99,22 @@ def test_signature_and_graph_contract(tmp_path):
         m.core_signature = key.sign(sig_msg(m, 1, 0, m.core_body))
         write()
 
-    sign(8)
-    assert tp4.verify(tmp_path, path) == m.signer.hex()
-    m.ranks[3].body += b"x"
+    sign(2 * tp)
+    assert tp4.verify(tmp_path, path, tp) == m.signer.hex()
+    with pytest.raises(ValueError, match="deployment"):
+        tp4.verify(tmp_path, path, 6 - tp)
+    wrong = dict(profile, public_key=list(bytes(32)))
+    (tmp_path / tp4.PROFILE).write_text(json.dumps([wrong]))
+    with pytest.raises(ValueError, match="local publisher"):
+        tp4.verify(tmp_path, path, tp)
+    (tmp_path / tp4.PROFILE).write_text(json.dumps([profile]))
+    m.ranks[-1].body += b"x"
     write()
     with pytest.raises(InvalidSignature):
-        tp4.verify(tmp_path, path)
-    sign(4)
+        tp4.verify(tmp_path, path, tp)
+    sign(1)
     with pytest.raises(ValueError, match="max_active"):
-        tp4.verify(tmp_path, path)
+        tp4.verify(tmp_path, path, tp)
 
 
 def test_router_output_and_workspace_guards():
@@ -116,3 +126,54 @@ def test_router_output_and_workspace_guards():
     assert disjoint_ranges([(427008, 9216)], [(436224, 192), (436416, 192)])
     assert not disjoint_ranges([(427008, 9216)], [(436223, 192)])
     assert not disjoint_ranges([(0, 196608)], [(6144, 192)])
+
+def test_workspace_isolation(tmp_path):
+    for tp in (2, 4):
+        cmd = ["bash", KIT / f"tp{tp}.sh", "check", tmp_path]
+        tmp_path.chmod(0o755)
+        result = subprocess.run(cmd, capture_output=True)
+        assert result.returncode and b"0700" in result.stderr
+        tmp_path.chmod(0o700)
+        (tmp_path / "tensor-parallel").write_text(str(6 - tp))
+        result = subprocess.run(cmd, capture_output=True)
+        assert result.returncode and b"separate workspaces" in result.stderr
+
+
+def test_local_signers_are_independent(tmp_path):
+    pytest.importorskip("flare_heliopause")
+    a, b = tmp_path / "tp2", tmp_path / "tp4"
+    for path in (a, b):
+        path.mkdir(mode=0o700)
+        tp4.initialize(path)
+    assert tp4.public_bytes(a) != tp4.public_bytes(b)
+    (a / tp4.KEY).chmod(0o644)
+    with pytest.raises(ValueError, match="owner-only"):
+        tp4.initialize(a)
+    (a / tp4.KEY).chmod(0o600)
+    shutil.copyfile(b / tp4.PROFILE, a / tp4.PROFILE)
+    with pytest.raises(ValueError, match="does not match"):
+        tp4.initialize(a)
+    (a / tp4.KEY).unlink()
+    (a / tp4.PROFILE).unlink()
+    (a / "raw-core.txt").touch()
+    with pytest.raises(ValueError, match="Missing signing"):
+        tp4.initialize(a)
+    assert not (a / tp4.KEY).exists()
+
+
+def test_payload_catalog_matches_repacked_executable():
+    from generate_tp4_placement import load_proto_modules
+    from optimize_tp4_core import digest, update_payload
+
+    c, _ = load_proto_modules()
+    rank, dep = c.RankBody(), c.DeploymentBody()
+    old = digest(b"abc")
+    loc = c.PayloadLocation(payload_id=old)
+    for body in (rank, dep):
+        body.payloads.add(id=old, nbytes=3)
+    rank.resources.add().stored.payload_id = old
+    update_payload(rank, dep, loc, old, b"abcd")
+    assert loc.payload_id == rank.resources[0].stored.payload_id == digest(b"abcd")
+    assert dep.payloads[0] == rank.payloads[0] == c.PayloadDescriptor(id=digest(b"abcd"), nbytes=4)
+    with pytest.raises(ValueError, match="Inconsistent"):
+        update_payload(rank, dep, loc, old, b"abc")

@@ -1,101 +1,105 @@
-# Part 1：双卡 2× RTX 4090 48G（TP2 MXFP4）完整部署与调优指南
+# Hy4-Flash 双卡 MXFP4 四路并发部署
 
-> **2026-12-16 V2 算力释放更新**：`export_tp2_mxfp4.sh` 现已默认集成 **`SM89_PREFILL_FP8_DENSE=1`（Hybrid FP8 Dense V2）**，通过 1-pass 向量化行量化 + `cuBLASLt FP8 (use_fast_accum=True)`（`K≥3072, N≥1536`）+ Triton K=128 FP8（`K<3072`）+ `mutates_args` 零泄漏图池复用，充分释放 RTX 4090（特别是 `gpu-unlock-ada` 解锁 660 TFLOPS FP8）稠密预填充算力：在 TP2 MXFP4 上实测 **16K–100K Prefill 稳破 `10,023–10,140 tok/s`（+16%–18%），200K 达 `9,680 tok/s`**，完整原理与基准见 [SM89_UNLOCK_660TF_TUNING.md](SM89_UNLOCK_660TF_TUNING.md)。
+用两张 48 GB RTX 4090 从[腾讯 Hy4-flash-FP8 原始权重](https://huggingface.co/tencent/Hy4-flash-FP8/tree/c658d020bd502f2d388328caf73dbda42668de54)生成本机签名核心。双卡通用配方保留视觉、DFly2 和工具调用。每次最多同时生成四路文本，图像编码并发为一。四张卡运行八路的配置见[TP4 FP8 指南](PART2_TP4_FP8.md)。
 
-> 本文介绍从公开权重导出的通用档。已有配套引擎和签名核心时，参阅[视觉权重预取与常驻部署指南](TP2_COMPACT_MOE.md)。预取档保留 16,384 patch 视觉图，实测共享窗口 559,360 tokens，预填充块上限 4,096，单路 20 题合计 153.91 tok/s。通用导出不会自动生成这套显存布局。
+## 准备环境
 
-通用档将 **Tencent Hy4-Flash** 全部 42 层主干权重完整装入 **2 张 RTX 4090 48G（96 GiB VRAM）**，60.9 GiB Engram 表常驻主机内存，实现 **16/16 路由专家零跳过全算**、完整 **`16384` patch（`2048×2048` px）高清识图**、**383K–405K 纯显存 KV + 56–64 GiB 内存前缀缓存**，以及 **4 并发 381.9 tok/s 硬件解码**。
+在 Linux x86-64 上按[主机准备](../../QUICKSTART.md#准备主机)安装系统工具、CUDA Toolkit、Rust 和 Python 3.12。导出时独占两张卡，预检查要求每卡至少有 46 GiB 可用显存。编译期间每卡剩余显存一度降至约 150 MiB。先用 `nvidia-smi topo -m` 选卡，优先同一个 PCIe 交换机下的卡。两个方向都要支持 CUDA P2P。普通 24 GB 版无法运行这套配置。
 
----
+建议主机内存 256 GiB 以上，同一块盘预留 1 TiB 给原始 FP8（约 267 GiB）、转换检查点、签名核心、临时文件和编译缓存。工作目录使用支持硬链接的本地文件系统。已有原始权重时，两条配方可以共用同一个只读的原始模型目录。转换目录、签名和缓存各自独立。
 
-## 1. 精度架构与显存账本
+## 从零启动
 
-本方案不是全局 4-bit 量化，而是**高精度混合量化**：
+下面的命令用同一普通用户执行。首次使用先克隆仓库。已在仓库内的读者从设置显卡开始。
+
+```bash
+git clone https://github.com/bluewowo/flare-hy4flash-sm89.git
+cd flare-hy4flash-sm89
+export CUDA_VISIBLE_DEVICES=0,1
+W="$HOME/hy4-tp2"
+bash sm89-hy4-flash/tp2.sh up "$W"
+```
+
+已有原始权重时，把最后一行换成下面这条，路径指向包含索引和全部 148 个分片的目录。
+
+```bash
+bash sm89-hy4-flash/tp2.sh up "$W" /models/Hy4-flash-FP8
+```
+
+首次运行创建独立的 Python 环境、编译两个 Rust 组件、检查上游配方导入、生成密钥、检查显卡、转换和导出，最后在前台运行服务。无需预装全局 `ignition`、查找时间戳目录或手工组装 `PYTHONPATH`。默认监听 `127.0.0.1:8075`。若已有其他服务占用端口，可在启动和验收终端都执行 `export FLARE_PORT=8076`。两套服务同时运行时还须分配互不重叠的显卡。
+
+## 分步构建与日常操作
+
+在仓库根目录设置 `W="$HOME/hy4-tp2"` 和 `export CUDA_VISIBLE_DEVICES=0,1`。已运行 `up` 的用户无需重复构建。
+
+| 操作 | 命令 |
+| --- | --- |
+| 仅安装、编译并生成本地密钥 | `bash sm89-hy4-flash/tp2.sh setup "$W"` |
+| 从已有原始权重构建，完成后退出 | `bash sm89-hy4-flash/tp2.sh build "$W" /models/Hy4-flash-FP8` |
+| 在 CPU 上核对签名、图规格、引擎与配套文件 | `bash sm89-hy4-flash/tp2.sh check "$W"` |
+| 启动已构建的核心 | `bash sm89-hy4-flash/tp2.sh serve "$W"` |
+| 在另一个终端验收空闲服务 | `bash sm89-hy4-flash/tp2.sh bench "$W"` |
+| 正常停止 | 在服务终端按 Ctrl+C，等待显存释放 |
+
+验收时先调用 `curl -fsS http://127.0.0.1:8075/v1/models`。核对 `Hy4-Flash`、`max_concurrency=4` 和 `prefill_chunk_size=8192`。按实际的 `max_model_len` 分配输入和输出，显存 KV 池供所有请求共享。用[第一条请求示例](../../README.md#发送第一条请求)测试聊天。`bench` 检查 High 算术、1/2/4 路生成、红蓝图片和工具参数。四路验收应报告 `C=4 active_peak=4`。
+
+## 首次构建的进度
+
+下表使用两张 48 GB RTX 4090、本地已校验的 148 个 FP8 分片和空内核缓存。原始文件和工作目录置于内存文件系统。使用 SSD 时读写耗时会变化。表中不含下载和安装依赖的时间。
+
+| 阶段 | 实测耗时 | 验收依据 |
+| --- | ---: | --- |
+| 转换为 MXFP4 检查点 | 313.7 秒 | 49 个分片，2,285 个张量，约 145.3 GiB |
+| 构建计算图目录 | 197.6 秒 | 每卡 36 个规格，包括 4 张视觉图 |
+| 内核调优 | 718.6 秒 | PCIe 通信调优 721/721，5,159 次候选测量 |
+| 编译前向计算 | 1,715.1 秒 | 两个编译进程，期间可能长时间没有新日志 |
+| 加载与预热 | 215.9 秒 | `Load and warm compiled forwards` 完成 27/27，随后服务图预热完成 36/36 |
+| 导出本机核心 | 158.9 秒 | 核心及配套文件约 144 GiB，日志应有 `Verified 4 signatures` |
+
+编译时可在另一终端运行 `find "$HOME/hy4-tp2/kernel-cache" -type f -mmin -3 | wc -l`，查看最近三分钟的文件更新情况。预热中若出现 `CUDACachingAllocator` 的 `memory allocation failed with OOM` 警告，先看后续阶段是否完成。实测一次 192 MiB 分配告警后，两张卡均顺利完成预热。若进程因 `OutOfMemoryError` 退出，请先检查其他显存占用，排除后用同一目录和命令重试。最终以构建退出状态、验签和真实请求为准。
+
+## 双卡验收实测
+
+按上面的分步命令从原始权重构建，环境安装完成后，`build` 耗时约 57 分钟。将工作目录的签名私钥移到离线存储后，`check` 和 `serve` 均通过。服务启动用时 30.9 秒，共享 KV 池为 **389,888 token**。启动时上传 66 张图，文本并发 4，预填充块 8,192。实际容量取决于可用显存。
+
+在空闲服务上运行 `bash sm89-hy4-flash/tp2.sh bench "$W"`。测试按并发数选取不同问题，每路生成 512 token，使用流式输出、温度 0、`no_think`。合计吞吐为整批输出 token 总数除以从首个请求发出到最后一条流结束的时间。
+
+| 服务端活跃峰值 | 输出总数 | 整批耗时 | 合计吞吐 | 首 token 延迟中位数 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 512 | 3.365 秒 | 152.1 tok/s | 52.5 ms |
+| 2 | 1,024 | 3.933 秒 | 260.4 tok/s | 51.7 ms |
+| 4 | 2,048 | 5.495 秒 | 372.7 tok/s | 62.3 ms |
+
+另测 High 算术、红蓝两张 576×576 单图、工具名和 JSON 参数，均通过。以上为单次短请求验收，未测满窗口或持续负载。
+
+## 本机签名与恢复
+
+工作目录放在仓库外并设为 0700。第一次运行由原生扩展生成 Ed25519 私钥 `development-signing-key.pem`（0600）和只包含公钥及发布者信息的 `development-publisher.json`。导出使用本机私钥。检查和启动用公钥分别验证一份核心签名、一份部署签名及两个 rank 的签名。首次启动在目录内创建 `trust.toml`。无需作者私钥、GitHub 令牌或公用的核心摘要。
+
+`raw-core.txt` 指向签名核心。保留核心所有配套文件，单独复制 `model.safetensors` 无法恢复模型。私钥只在准备和签名时使用，离线保管后仍能执行 `check` 和 `serve`。重新执行 `setup`、`build` 或 `up` 时请先恢复同一密钥。丢失密钥时可以换一个空工作目录，从原始权重生成新密钥和核心。更多说明见[签名排障](../../QUICKSTART.md#本地签名与排障)。
+
+## 转换与导出参数
+
+- 环境安装和依赖补丁见[固定提交表](PART2_TP4_FP8.md#自动完成的构建与补丁)。TP2 使用同一套准备工具与编译器，服务采用 `balanced` 调度，默认主机前缀缓存 64G，Engram 表另占约 61 GiB。可用 `PREFIX_CACHE_MEMORY=16G` 调小主机缓存。
+- [MXFP4 转换器](../converters/convert_hy4_to_mxfp4.py)在第一张可见卡上转换 41 层专家，每层保存 gate、up、down 三个打包权重和各自的尺度。总计 49 个文件、2,285 个张量。转换报告在 `checkpoint/sm89_conversion_report.json`。指定 `TP2_CHECKPOINT_DIR` 可将检查点放到独立的空目录。
+- [双卡导出脚本](../scripts/export_tp2_mxfp4.sh)使用 `--online-mxfp8`、两枚 DFly2 草稿、固定验证宽度策略和 8,192 token 预填充块。启用分片词嵌入、SM89 混合 FP8 稠密投影，以及 `B12X_SM89_MOE_FC1_WARPS=8`、`B12X_SM89_MOE_ROUTE_GROUP_WIDE=1`、`B12X_SM89_W13C_FC2_BN256_MIN_M=6`。内核原理见[SM89 预填充优化](SM89_UNLOCK_660TF_TUNING.md)。
+- [视觉预取和紧凑图配置](TP2_COMPACT_MOE.md)需要匹配的历史引擎和已签名产物。保留对应的参数与摘要检查供已有产物的用户使用。通用配方不加载这些文件，也不承诺 559,360 token 窗口。四卡脚本的图改写和映射专用于 TP4。
+
+## 权重和显存布局
+
+只有路由专家采用 MXFP4。下表中的相似度为转换过程中的抽样参考，无法代表模型的任务准确率。
 
 | 模块 | 存储精度 | 说明 |
 |---|---|---|
 | 41 层 MoE 路由专家（512 选 16） | **OCP MXFP4 (`E2M1 + UE8M0 K/32`)** | ~4.25 bpw，离线 GPU 转换实测余弦 **`cos ≈ 0.9937`**，16/16 专家零跳过全算 |
 | Attention / 共享专家 / 稠密层 / DFly2 投机头 | **MXFP8 (~8.25 bpw) + BF16** | 配合 `--online-mxfp8` 压缩剩余 BF16 线性层，实测单层输出 `cos = 0.99965` |
-| `embed_tokens`（120K 词表） | **BF16 零损 TP2 列切分** | `HY4_SHARDED_EMBEDDING=1`，每卡 `708 → 354 MiB`（**逐位 `torch.equal` 零误差**，立省 +45K KV） |
+| `embed_tokens`（120K 词表） | **BF16 TP2 列切分** | `HY4_SHARDED_EMBEDDING=1`，每卡 `708 → 354 MiB`（**逐位 `torch.equal` 零误差**，具体容量以实机为准） |
 | 4 张 Engram 大表（Layers 1/11/21/31） | **`FP8_E4M3_E8M0` (8.25 bpw)** | 共 `60.85 GiB`，`cos = 0.99964`，常驻主机 RAM，零显存占用 |
-| KV Cache（30 层 SWA + 12 层 Sparse MLA） | **原生 BF16（SWA）+ 原生 FP8 Latent（MLA）** | 与官方模型精度一致 |
+| KV Cache（30 层 SWA + 12 层 Sparse MLA） | **原生 BF16（SWA）+ 原生 FP8 Latent（MLA）** | 计算图内保存的 KV 格式 |
 
 ---
 
-## 2. 硬件拓扑选卡建议（强烈建议先查！）
-
-在多卡机器上，请先运行：
-```bash
-nvidia-smi topo -m
-nvidia-smi --query-gpu=index,name,vbios_version,pci.bus_id --format=csv
-```
-选卡原则：
-1. **优先选择连接在同一颗 PCIe Switch 下（拓扑矩阵显示 `PIX`）的两张 4090**，PCIe P2P 延迟最低；
-2. **优先选择相同 VBIOS 版本**的两张卡，避免满载显存频率或 Boost 曲线不一致导致 TP 同步木桶效应（实测同 `PIX` + 同 VBIOS 相比跨节点/混 VBIOS 可直接白嫖 **3%–5%** 步时收益）；
-3. 若使用消费卡 P2P 开源内核模块，`serve_tp2_mxfp4.sh` 已默认传入 `--bypass-performance-check`。
-
----
-
-## 3. 完整复现步骤
-
-### 步骤 1：搭建环境并编译 `flare v0.7.3`
-```bash
-export WORK_DIR=/data/flare-hy4-work
-bash sm89-hy4-flash/scripts/setup_env.sh
-```
-
-### 步骤 2：离线 GPU 转换权重（官方 FP8 → SM89 MXFP4）
-```bash
-python sm89-hy4-flash/converters/convert_hy4_to_mxfp4.py \
-  --src /data/models/Hy4-flash \
-  --dst /data/models/Hy4-flash-SM89-MXFP4 \
-  --device cuda:0
-```
-- 支持断点续跑（已通过校验的分片自动跳过），单张 4090 全流程约 **10–15 分钟**；
-- 转换完成后输出约 **143 GB**，并在目标目录生成 `sm89_conversion_report.json` 记录每层余弦相似度。
-
-### 步骤 3：导出 TP2 MXFP4 原生核心（36 张 CUDA Graph）
-```bash
-export WORK_DIR=/data/flare-hy4-work
-export CKPT=/data/models/Hy4-flash-SM89-MXFP4
-export CUDA_VISIBLE_DEVICES=0,1   # 改为你选定的 PIX 双卡物理序号
-bash sm89-hy4-flash/scripts/export_tp2_mxfp4.sh
-```
-
-脚本已固化以下经过单卡 CUDA Graph 微基准严格筛选的 SM89 最优参数：
-- **SM89 Wave-13C MXFP4-CSF MoE 三联参数**（面向 128-SM 满血 4090 + `E=512, topk=16` 再校准，`M=1..8192` 全线提速、`cos = 0.9999999`）：
-  - `B12X_SM89_MOE_FC1_WARPS=8`（Decode `M=3/6/12` 单层直降 `-4.3% ~ -6.4%`）
-  - `B12X_SM89_MOE_ROUTE_GROUP_WIDE=1`（1024 线程 4-way banked SMEM 直方图，Prefill 全线 `-1.4% ~ -2.6%`）
-  - `B12X_SM89_W13C_FC2_BN256_MIN_M=6`（覆盖 2 并发 / 4 并发 `d2_fixed` 投机验证）
-- **明确剔除的负收益项**：不要开启 `--native-dense-activations`（SM89 上 Decode `M=3/6/12` 反慢 `1.12x–2.75x`），也不要设 `B12X_SM89_MOE_PREFILL_V4=1`（反慢 29%）。
-- **零损词表列切分 + 48G 调优解锁**：`HY4_SHARDED_EMBEDDING=1`（`-354 MiB/卡`）+ `HY4_TUNING_HEADROOM_MB=0`（保留 Ignition 内置 1 GiB 安全增长缓冲，使 `--autotune-effort default` 在 48G 显存上顺利完成 5,000+ 次含本机 `comm.pcie` 的实测择优，耗时仅 ~10 分钟）。
-- **精简 36 图 + 满血识图**：`--mtp-only --mtp-draft-tokens 2 --no-mtp-adaptive-verification --image-concurrency 1`（保留完整 `16384` patch / `2048×2048` px 识图能力，不裁剪分辨率）。
-
-> 如希望首次调试更快完成（跳过 10 分钟实测赛马），可临时传 `AUTOTUNE_EFFORT=off`；正式生产强烈建议保持默认 `AUTOTUNE_EFFORT=default`。
-
-### 步骤 4：启动官方 `Flare v0.7.3` 服务
-```bash
-export WORK_DIR=/data/flare-hy4-work
-export CUDA_VISIBLE_DEVICES=0,1
-bash sm89-hy4-flash/scripts/serve_tp2_mxfp4.sh \
-  "$WORK_DIR/cores/models/Hy4-flash-SM89-MXFP4/<exported-core-dir>/model.safetensors"
-```
-启动日志中可确认官方 `v0.7.3` 的核心红利：
-- `stack 96 B (max 72 B, recorded 1024 B)`（PR #849 ELF64 自动栈裁剪，每卡再白嫖 ~175 MiB 显存 ≈ `+22K` KV）；
-- 满显存（不传 `--memory-limit`）KV 池约 **`~405,000` tokens**；若因其他常驻进程需预留少许显存（如 `--memory-limit=-620M`），仍可保住 **`383,488` KV tokens** + **`56.0 GiB` 主机前缀缓存**。
-
-### 步骤 5：运行验收脚本
-
-确认服务实际容量后选择检索长度。单路分长度测速可执行 `python3 sm89-hy4-flash/scripts/benchmark_tp2.py --prefill 512 1024 2048 4096 8192 16384 32768`。逐条检查缓存命中与实际输入长度。
-```bash
-python sm89-hy4-flash/scripts/verify_deployment.py \
-  --base-url http://127.0.0.1:8075 \
-  --niah 100,200,380
-```
-
----
-
-## 4. 实测性能参考（2× RTX 4090 48G `PIX`，`Flare v0.7.3`）
+## 指定引擎的独立基准参考（2× RTX 4090 48G `PIX`，`Flare v0.7.3`）
 
 | 测试项 | 实测数据 |
 |---|---|

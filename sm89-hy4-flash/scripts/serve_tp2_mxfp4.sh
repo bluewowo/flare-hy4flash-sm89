@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Part 1: Serve Hy4-Flash SM89 MXFP4 on 2x RTX 4090 48G (TP2) using Flare v0.7.3
+# Serve a signed Hy4-Flash SM89 MXFP4 core on two 48 GB RTX 4090 GPUs.
 #
 # Use --vision-prefetch or --compact-moe after CORE only with the matched engine, placement and core.
 # Usage:
@@ -64,7 +64,11 @@ if [[ $profile != standard ]]; then
   verify_digest "$CORE" "$manifest" manifest
   scheduling=(--scheduler-policy throughput --memory-limit=-1110M)
 else
-  FLARE_BIN="${FLARE_BIN:-$WORK_DIR/flare}"
+  if [[ -x "$WORK_DIR/bin/flare" ]]; then
+    FLARE_BIN="${FLARE_BIN:-$WORK_DIR/bin/flare}"
+  else
+    FLARE_BIN="${FLARE_BIN:-$WORK_DIR/flare}"
+  fi
   scheduling=(--scheduler-policy balanced --prefix-cache-memory "${PREFIX_CACHE_MEMORY:-${HOST_PREFIX_CACHE_LIMIT:-64G}}")
 fi
 CONFIG="${CONFIG:-$WORK_DIR/ignition.toml}"

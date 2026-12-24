@@ -1,4 +1,4 @@
-"""Verify active scheduler slots and independent replies on the local TP4 endpoint."""
+"""Verify active scheduler slots and independent replies on the local TP2 or TP4 endpoint."""
 
 import base64
 import io
@@ -7,6 +7,7 @@ import os
 import random
 import secrets
 import statistics
+import sys
 import threading
 import time
 import urllib.request
@@ -123,7 +124,7 @@ def check_tool():
 def check_long():
     rng = random.Random(1214)
     for count in (700, 1750, 3500, 7000, 11600):
-        code = "FP8-TP4-" + secrets.token_hex(5)
+        code = "HY4-" + secrets.token_hex(5)
         lines = [f"批次 {secrets.token_hex(8)}：以下是传感器原始日志。\n"]
         for i in range(count):
             if i == count // 2:
@@ -136,12 +137,19 @@ def check_long():
 
 
 def main():
+    tp = int(sys.argv[1]) if len(sys.argv) > 1 else 4
     with open_local("/v1/models") as resp:
-        print("Model IDs", [m["id"] for m in json.load(resp)["data"]])
+        models = json.load(resp)["data"]
+    if len(models) != 1 or models[0]["id"] != "Hy4-Flash":
+        raise RuntimeError("Expected the dedicated Hy4-Flash endpoint")
+    settings = models[0]["flare"]
+    if settings["max_concurrency"] != tp * 2 or settings["prefill_chunk_size"] != 8192:
+        raise RuntimeError(f"Wrong service for TP{tp}. Check FLARE_PORT and the selected core")
+    print("Hy4-Flash", settings["max_concurrency"], "slots, shared KV", models[0]["max_model_len"])
     if "1290" not in chat("计算 29*31 + 17*23，最后只写整数。", 2048, "high")[-1].replace(",", ""):
         raise RuntimeError("Arithmetic check failed")
     print("High arithmetic passed", flush=True)
-    for size in (1, 4, 8):
+    for size in (1, tp, 2 * tp):
         batch(size)
     for color, label in (("red", "红"), ("blue", "蓝")):
         buf = io.BytesIO()

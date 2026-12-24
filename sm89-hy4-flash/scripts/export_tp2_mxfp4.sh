@@ -20,7 +20,7 @@ set -euo pipefail
 WORK_DIR="${WORK_DIR:?Set WORK_DIR to your setup_env.sh workspace}"
 CKPT="${CKPT:?Set CKPT to your converted Hy4-flash-SM89-MXFP4 directory}"
 CFG="${CFG:-$WORK_DIR/ignition.toml}"
-IGNITION="${IGNITION:-$(which ignition)}"
+IGNITION="${IGNITION:-}"
 
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
@@ -50,7 +50,15 @@ if [[ -d "$WORK_DIR/exporter-overlay/ignition" ]]; then
   export PYTHONPATH="$WORK_DIR/exporter-overlay${PYTHONPATH:+:$PYTHONPATH}"
 fi
 
-exec "$IGNITION" export "$CKPT" \
+if [[ -n "$IGNITION" ]]; then
+  runner=("$IGNITION")
+elif [[ -x "$WORK_DIR/venv/bin/python" ]]; then
+  runner=("$WORK_DIR/venv/bin/python" -m hyperflare_recipes.cli)
+  export PYTHONPATH="$WORK_DIR/native:$WORK_DIR/src/ignition-python:$WORK_DIR/src/hyperflare-recipes:$WORK_DIR/src/flashinfer:$WORK_DIR/src/flashinfer/flashinfer/experimental/b12x/_compat"
+else
+  runner=(ignition)
+fi
+exec "${runner[@]}" export "$CKPT" \
   --config "$CFG" \
   --repo-id local/hy4-flash-sm89-mxfp4 \
   --gpus 0,1 \

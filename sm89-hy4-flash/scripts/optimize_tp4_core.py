@@ -207,6 +207,22 @@ def disjoint_ranges(left, right):
     return all(a + n <= b or b + m <= a for a, n in left for b, m in right)
 
 
+def update_payload(rank, deployment, location, old_id, data):
+    """Keep the rank, deployment catalog and companion locator consistent."""
+    descriptors = [p for p in rank.payloads if p.id == old_id]
+    copies = [p for p in deployment.payloads if p.id == old_id]
+    if len(descriptors) != 1 or len(copies) > 1 or location.payload_id != old_id:
+        raise ValueError("Inconsistent executable payload descriptors")
+    new_id = digest(data)
+    for descriptor in descriptors + copies:
+        descriptor.id = new_id
+        descriptor.nbytes = len(data)
+    for resource in rank.resources:
+        if resource.stored.payload_id == old_id:
+            resource.stored.payload_id = new_id
+    location.payload_id = new_id
+
+
 def optimize_core(
     orig_core_path: Path,
     dest_dir: Path,
@@ -652,14 +668,16 @@ def optimize_core(
                 bhead = json.loads(fp.read(bhlen))
                 bindex = fp.tell()
                 bpayload = fp.read()
-            assert digest(bpayload) == old_pid
+            if digest(bpayload) != old_pid:
+                raise ValueError(f"Executable payload digest mismatch in {orig_blob}")
             new_buf = bytearray()
             for idx_r, x in enumerate(rank.resources):
                 if x.stored.payload_id != old_pid:
                     continue
                 a = x.stored.offset
                 blk = bpayload[a : a + x.stored.nbytes]
-                assert len(x.chunk_sha256) == 1 and digest(blk) == x.chunk_sha256[0]
+                if len(x.chunk_sha256) != 1 or digest(blk) != x.chunk_sha256[0]:
+                    raise ValueError(f"Executable chunk mismatch in {orig_blob}")
                 if idx_r in changes:
                     blk = compress_zstd(changes[idx_r])
                     x.decoded_nbytes = len(changes[idx_r])
@@ -667,14 +685,7 @@ def optimize_core(
                 x.stored.offset = len(new_buf)
                 x.stored.nbytes = len(blk)
                 new_buf.extend(blk)
-            new_hsh = digest(bytes(new_buf))
-            for x in rank.resources:
-                if x.stored.payload_id == old_pid:
-                    x.stored.payload_id = new_hsh
-            pd = next(p for p in rank.payloads if p.id == old_pid)
-            pd.id = new_hsh
-            pd.nbytes = len(new_buf)
-            loca.payload_id = new_hsh
+            update_payload(rank, dep, loca, old_pid, new_buf)
             bhead[loca.tensor].update(shape=[len(new_buf)], data_offsets=[0, len(new_buf)])
             write_st(dest_blob, bhead, bindex, bytes(new_buf))
 

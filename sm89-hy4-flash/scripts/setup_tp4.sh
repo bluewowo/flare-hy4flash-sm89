@@ -4,7 +4,7 @@ work=${WORK_DIR:?}
 pack=$(cd "$(dirname "$0")/.." && pwd -P)
 root=$(dirname "$pack")
 jobs=${JOBS:-12}
-for tool in git cmake nasm protoc pkg-config nvcc cargo rustc; do
+for tool in git cmake nasm protoc pkg-config nvcc cargo rustc flock tar; do
     command -v "$tool" >/dev/null || { echo "Missing build dependency $tool" >&2; exit 1; }
 done
 mkdir -p "$work"/{tmp,native,src,logs,bin}
@@ -23,6 +23,16 @@ if [[ ! -e venv/.dependencies ]]; then
     touch venv/.dependencies
 fi
 # Each patch set is tied to a specific source commit. Never reset a user's checkout.
+fetch_source() {
+    local attempt
+    for attempt in 1 2 3; do
+        if git -c http.lowSpeedLimit=1024 -c http.lowSpeedTime=90 "$@"; then
+            return 0
+        fi
+        if [[ $attempt != 3 ]]; then sleep "$((attempt * 3))"; fi
+    done
+    return 1
+}
 checkout() {
     local name=$1 repo=$2 rev=$3
     shift 3
@@ -33,11 +43,11 @@ checkout() {
     tmp=$(mktemp -d "$work/src/$name.XXXXXXXX")
     git -C "$tmp" init -q
     git -C "$tmp" remote add origin "https://github.com/hughmadden/$repo.git"
-    git -C "$tmp" fetch -q --depth 1 origin "$rev"
+    fetch_source -C "$tmp" fetch -q --depth 1 origin "$rev"
     git -C "$tmp" checkout -q --detach "$rev"
     for patch in "$@"; do git -C "$tmp" apply "$pack/patches/$patch"; done
     if [[ "$name" == flashinfer ]]; then
-        git -C "$tmp" submodule update --init --depth 1 -- 3rdparty/cutlass 3rdparty/cccl 3rdparty/spdlog
+        fetch_source -C "$tmp" submodule update --init --depth 1 -- 3rdparty/cutlass 3rdparty/cccl 3rdparty/spdlog
     fi
     echo "$key" > "$tmp/.tp4-source"
     mv "$tmp" "$d"

@@ -1,6 +1,15 @@
-# Hy4-Flash FP8 on Hyperflare · RTX 4090 48 GB × 4
+# Hy4-Flash on Hyperflare · 四卡 FP8 与双卡 MXFP4
 
-**用四张 48 GB 版 RTX 4090 部署一个 Hy4-Flash 服务，同时处理八路文本请求。** 从腾讯官方 FP8 权重开始，一条命令完成模型转换、SM89 内核编译、四卡导出、签名和启动。支持图片输入、工具调用和流式输出。
+从腾讯官方 FP8 权重开始，一条命令完成转换、SM89 内核编译、导出、签名和启动。两套配方都支持图片输入、工具调用和流式输出。
+
+| 选择 | 显卡 | 路由专家 | 并发上限 | 部署入口 |
+| --- | --- | --- | --- | --- |
+| TP4 | 4 × RTX 4090 48 GB | MXFP8 | 文本 8 路，视觉编码 1 路 | [四卡部署](QUICKSTART.md) · [完整配方](sm89-hy4-flash/docs/PART2_TP4_FP8.md) |
+| TP2 | 2 × RTX 4090 48 GB | MXFP4 | 文本 4 路，视觉编码 1 路 | [双卡部署与完整配方](sm89-hy4-flash/docs/PART1_TP2_MXFP4.md) |
+
+**两套配方都在本机生成自己的签名密钥。** 可以共用原始权重目录，请分别创建私有工作目录。无需作者私钥、预制核心或 GitHub 访问令牌。
+
+## TP4 八路实测
 
 [快速部署](QUICKSTART.md) · [完整配方与补丁](sm89-hy4-flash/docs/PART2_TP4_FP8.md) · [性能实测](#性能实测) · [签名与排障](sm89-hy4-flash/docs/PART2_TP4_FP8.md#本机签名和信任) · [腾讯原始权重](https://huggingface.co/tencent/Hy4-flash-FP8/tree/c658d020bd502f2d388328caf73dbda42668de54)
 
@@ -13,7 +22,7 @@
 
 > **先确认显卡规格。** 这套配方需要每张卡有 48 GB 显存，四卡之间支持双向 CUDA P2P。普通 24 GB 版 RTX 4090 无法运行此配置。八并发指文本生成，视觉编码每次处理一路。
 
-## 从原始权重启动
+## 从原始权重启动 TP4
 
 准备 Linux x86-64、NVIDIA 驱动、完整 CUDA Toolkit、Python 3.12 和 Rust。建议预留至少 256 GiB 主机内存和 1 TiB 可用 SSD 空间。首次部署请先看 [Ubuntu 环境准备和硬件检查](QUICKSTART.md#准备主机)。
 
@@ -31,6 +40,24 @@ bash sm89-hy4-flash/tp4.sh up "$HOME/hy4-tp4" /models/Hy4-flash-FP8
 ```
 
 `$HOME/hy4-tp4` 存放本机密钥、编译缓存、转换检查点和运行核心。首次启动让脚本在仓库外创建该目录。构建会占用四张卡，编译前向计算时可能数十分钟没有新日志。[如何查看进度和恢复构建](QUICKSTART.md#判断构建进度)
+
+## 两张卡启动 TP2
+
+完成[主机准备](QUICKSTART.md#准备主机)并进入同一仓库根目录。只运行下面的双卡命令即可。已有权重时在末尾追加原始目录路径。切换服务前先停止占用同一端口或显卡的实例。
+
+```bash
+export CUDA_VISIBLE_DEVICES=0,1
+bash sm89-hy4-flash/tp2.sh up "$HOME/hy4-tp2"
+```
+
+[双卡手册](sm89-hy4-flash/docs/PART1_TP2_MXFP4.md)列出了分步构建、四路并发测试和重启命令。通用 TP2 入口不需要额外的视觉预取套件。
+
+双卡从原始权重导出后，移走私钥再启动，实测共享 KV 池 **389,888 token**，单路 **152.1 tok/s**，四路合计 **372.7 tok/s**。在空闲服务上另开终端执行以下命令，确认 `C=4 active_peak=4`。
+
+```bash
+bash sm89-hy4-flash/tp2.sh check "$HOME/hy4-tp2"
+bash sm89-hy4-flash/tp2.sh bench "$HOME/hy4-tp2"
+```
 
 ## 发送第一条请求
 
@@ -73,6 +100,8 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 bash sm89-hy4-flash/tp4.sh serve "$HOME/hy4-tp4"
 
 ## 性能实测
 
+以下为 TP4 数据。双卡数据见[TP2 基准](sm89-hy4-flash/docs/PART1_TP2_MXFP4.md#双卡验收实测)。
+
 同一台四卡主机，两轮短文本流式请求。各路使用不同问题，第二轮重复第一轮的提示。设置为 `no_think`、温度 0，每路上限 512 token。合计吞吐按所有请求输出的 token 总数除以整批耗时计算。
 
 | 活跃请求 | 首轮合计 tok/s | 第二轮合计 tok/s | 首轮整批耗时 | 首轮首 token 延迟中位数 |
@@ -80,6 +109,8 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 bash sm89-hy4-flash/tp4.sh serve "$HOME/hy4-tp4"
 | 1 | 197.1 | 200.9 | 2.598 秒 | 56.9 ms |
 | 4 | 438.6 | 457.8 | 4.669 秒 | 101.8 ms |
 | 8 | 620.8 | 639.7 | 6.598 秒 | 56.4 ms |
+
+另一次[四卡重新签名验收](sm89-hy4-flash/docs/PART2_TP4_FP8.md)在不含私钥的目录启动，实测八路合计 613.9 tok/s，活跃峰值为 8。
 
 首轮从四路增加到八路，合计吞吐提高 **41.5%**。每路平均分到的吞吐随并发增加而降低。重视单次响应速度时，可在客户端限制同时发出的请求数。
 
@@ -114,8 +145,8 @@ TP4_BENCH_LONG=1 bash sm89-hy4-flash/tp4.sh bench "$HOME/hy4-tp4"
 ## 文档与源码
 
 - [从空白主机到首个请求](QUICKSTART.md) · [完整补丁、固定版本和故障恢复](sm89-hy4-flash/docs/PART2_TP4_FP8.md)
-- [统一入口](sm89-hy4-flash/tp4.sh) · [转换与导出](sm89-hy4-flash/scripts/tp4.py) · [计算图优化](sm89-hy4-flash/scripts/optimize_tp4_core.py) · [验收脚本](sm89-hy4-flash/scripts/bench_tp4.py)
+- [四卡入口](sm89-hy4-flash/tp4.sh) · [双卡入口](sm89-hy4-flash/tp2.sh) · [转换与导出](sm89-hy4-flash/scripts/tp4.py) · [计算图优化](sm89-hy4-flash/scripts/optimize_tp4_core.py) · [验收脚本](sm89-hy4-flash/scripts/bench_tp4.py)
 - [SM89 算子移植原理](sm89-hy4-flash/docs/SM89_ARCHITECTURE_AND_TUNING.md) · [FP8 预填充优化](sm89-hy4-flash/docs/SM89_UNLOCK_660TF_TUNING.md)
-- [双卡 MXFP4 独立配方](sm89-hy4-flash/docs/PART1_TP2_MXFP4.md) · [四路版本快照](https://github.com/bluewowo/flare-hy4flash-sm89/tree/c5e638c4d0358c8a53dc64ec91181d6bd48ba24f)
+- [双卡 MXFP4 独立配方](sm89-hy4-flash/docs/PART1_TP2_MXFP4.md) · [TP4 四路版本快照](https://github.com/bluewowo/flare-hy4flash-sm89/tree/c5e638c4d0358c8a53dc64ec91181d6bd48ba24f)
 
 本项目基于 [NVIDIA Hyperflare](README.upstream.md) 独立适配 SM89。仓库提供源码和配方，详见 [LICENSE](LICENSE) 和 [第三方声明](THIRD_PARTY_NOTICES.md)。模型权重由使用者按[腾讯模型仓库](https://huggingface.co/tencent/Hy4-flash-FP8)的许可获取。请勿公开本机工作目录、私钥或下载凭证。

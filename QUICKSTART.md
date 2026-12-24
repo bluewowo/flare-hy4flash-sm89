@@ -1,10 +1,14 @@
 # 在四张 RTX 4090 上启动 Hy4-Flash FP8
 
+使用两张卡的读者可以先按本页安装系统工具，然后转到[TP2 MXFP4 四路部署](sm89-hy4-flash/docs/PART1_TP2_MXFP4.md#从零启动)。
+
 本指南从腾讯 FP8 原始权重构建一个 **TP4、八路文本并发** 的 Flare 服务。已有本仓库生成的工作目录可直接跳到[重启服务](#重启服务)。使用上游预制核心或 Orbit 集群的读者请看 [Flare serving quickstart](QUICKSTART.upstream.md)。
 
 ## 准备主机
 
 需要单台 Linux x86-64 主机，四张 **48 GB 版** RTX 4090，每张启动前至少空闲 46 GiB。四卡必须能相互直接访问显存。脚本在导出前检查 12 个有向 CUDA P2P 连接。普通 24 GB 版不满足显存要求。
+
+**导出前请清空所选显卡上的其他计算进程。** 46 GiB 是预检查的最低值。实际编译时还会使用额外显存，双卡导出时曾观察到每卡仅剩约 150 MiB。请关闭会自动抢回显卡的后台任务，直至服务启动。
 
 建议准备 256 GiB 以上主机内存及 1 TiB 可用 SSD。容量估算包含约 267 GiB 原始权重、215 GiB 转换检查点、222 GiB 核心，以及编译缓存和导出期间的临时分片。工作目录内的文件系统须支持硬链接。
 
@@ -28,11 +32,14 @@ rustc --version
 python3.12 --version
 protoc --version
 ulimit -Hn
+ulimit -l
 nvidia-smi --query-gpu=index,name,memory.total,memory.free --format=csv
 nvidia-smi topo -m
 free -h
 df -h "$HOME"
 ```
+
+请确认 PCI 设备标识。导出补丁识别的 RTX 4090 设备 ID 为 `0x2684`（`nvidia-smi --query-gpu=pci.device_id --format=csv` 显示 `0x268410DE`）。拓扑图只描述物理连接，导出前还需通过 CUDA 双向 P2P 检查。主机实测允许充足的锁页内存。若出现锁页失败，请联系管理员核对账户与服务的 memlock 限制。
 
 ## 选择权重来源
 
@@ -43,6 +50,8 @@ git clone https://github.com/bluewowo/flare-hy4flash-sm89.git
 cd flare-hy4flash-sm89
 export CUDA_VISIBLE_DEVICES=0,1,2,3
 ```
+
+首次使用建议在启动前先做[本地签名检查](#本地签名与排障)，其中的 `setup` 不下载模型。已启动服务的用户无需重复安装。
 
 下列两种启动方式任选一种。首次构建都需要联网获取 GitHub、Cargo、PyPI 和 PyTorch 的依赖。
 
@@ -58,6 +67,38 @@ bash sm89-hy4-flash/tp4.sh up "$HOME/hy4-tp4"
 bash sm89-hy4-flash/tp4.sh up "$HOME/hy4-tp4" /models/Hy4-flash-FP8
 ```
 
+## 本地签名与排障
+
+在执行 `up` 前，可先在仓库根目录执行下列命令。双卡用户将 `tp4.sh` 和 `hy4-tp4` 同时换成 `tp2.sh` 和 `hy4-tp2`。
+
+```bash
+W="$HOME/hy4-tp4"
+bash sm89-hy4-flash/tp4.sh setup "$W"
+stat -c '%a %n' "$W" "$W/development-signing-key.pem" "$W/development-publisher.json"
+```
+
+首次构建会拉取固定版本的依赖并编译。预期工作目录为 700，私钥为 600，终端只显示公钥指纹。再次执行同一命令，指纹应一致。构建完成后可用 `check` 检查签名和配套文件。使用 `serve` 只需要公钥配置、引擎和已构建的运行文件，保留工作目录结构及配套环境。服务在工作目录内记录 `trust.toml`，不会要求在 GitHub 上登记签名。只运行自己构建的工作目录。
+
+| 现象 | 处理方法 |
+| --- | --- |
+| 缺少 Git 元数据，无法执行 `git archive` | 用 `git clone` 获取仓库，保留 `.git`。新建独立工作目录，不在仓库内构建。 |
+| 依赖下载超时 | 检查 GitHub、子模块、Cargo、PyPI、PyTorch 的网络访问。恢复后重跑同一命令。无需提供作者凭据。 |
+| 工作目录或私钥权限过宽 | 确认是自己的本地目录及常规文件后执行 `chmod 700 "$W"` 和 `chmod 600 "$W/development-signing-key.pem"`。 |
+| 私钥缺失或公私钥不匹配 | 需要重新构建时从安全备份恢复原配对文件。只有私钥缺失且已有完整核心时，可用 `check` 和 `serve`。无法恢复时换空目录重新构建，保留原目录。 |
+| 签名、rank、显存映射或文件检查失败 | 核对所用脚本、工作目录、核心和发布者是否属于同一次部署。不要替换公钥、禁用验签或套用示例哈希。 |
+| 源码构建的 `flare --version` 显示 `0.0.0` | 这是本仓库 CLI 的 Cargo 包版本。用 `git rev-parse HEAD` 记录实际源码提交和对应工作目录。 |
+
+私钥和信任文件不得随项目发布。每个工作目录内独立生成本地 Ed25519 密钥，模板、索引和权重本身不含作者私钥。建议对需要保留的私钥做离线加密备份。
+
+### 可选的完整源文件校验
+
+脚本会检查七份元数据的 SHA-256、分片头和张量索引。若需排查大文件损坏，可以用[固定修订的校验清单](sm89-hy4-flash/config/tencent-fp8.sha256)逐字节检查所有 148 个分片。这会读取约 267 GiB。自动下载时把路径改为工作目录内的 `official`。
+
+```bash
+list="$PWD/sm89-hy4-flash/config/tencent-fp8.sha256"
+(cd /models/Hy4-flash-FP8 && sha256sum --check --quiet "$list")
+```
+
 ## 判断构建进度
 
 `up` 在前台运行。脚本安装独立 Python 环境，按[固定提交与补丁清单](sm89-hy4-flash/docs/PART2_TP4_FP8.md#自动完成的构建与补丁)构建本机引擎。它会自动完成以下工作，无需手工执行中间脚本。
@@ -68,7 +109,7 @@ bash sm89-hy4-flash/tp4.sh up "$HOME/hy4-tp4" /models/Hy4-flash-FP8
 | `Checked 127991 indexed tensors in 49 files` | 普通张量、41 层路由专家、四张 Engram 表已转换 |
 | `Construct graph catalog` | 每卡应有 50 个规格，包含八路的三种验证宽度 |
 | `Compile model forwards` | 四卡实测约 21 分钟。这时 GPU 利用率可能很低，可看下方的缓存更新时间 |
-| `Verified six signatures` | 已验证核心、部署及四个 rank 的签名。原始核心和优化核心都要验证 |
+| `Verified 6 signatures` | 已验证核心、部署及四个 rank 的签名。原始核心和优化核心都要验证 |
 | `Start server` | 等待本机模型接口可用，再发请求 |
 
 编译较久时，在第二个终端查看最近写入的文件。
