@@ -55,3 +55,21 @@ SM89 路由专家采用 K128 W8A8 Tensor Core 路径，先将专家输出写到�
 | 图片与工具 | 红、蓝两张独立单图，函数参数格式 | 通过。未覆盖全部多图、长工具链和工具异常恢复。 |
 
 数据来自实际导出的核心。不同提示和采样条件会改变草稿接受率。八并发只表示可同时生成，八个请求共享 KV，图片编码一次一路。部署脚本不会替用户修改系统驱动、功耗、频率、开机服务或网络权限。
+
+## 工具格式提示
+
+Hy4.1-Flash 处理嵌套参数时，有时把函数名和参数作为正文返回，客户端收不到结构化的 `tool_calls`。可选的[请求补丁](../hy41/tool_hint.py)在系统消息里明确指定 Hy4.1 的原生函数和参数标签，减少这种格式错误。默认关闭，适用于流式和非流式 Chat Completions。无需更换 Flare 二进制、重新导出或签名。
+
+在仓库根目录运行 Python 客户端时，先加载函数，再对发给 Hy4.1 的请求体调用一次。以下示例假定 `client` 已连接到 Flare，`messages` 和 `tools` 由应用提供。
+
+```python
+from runpy import run_path
+
+with_tool_hint = run_path("sm89-hy4-flash/hy41/tool_hint.py")["with_tool_hint"]
+payload = {"model": "Hy4-Flash", "messages": messages, "tools": tools}
+response = client.chat.completions.create(**with_tool_hint(payload))
+```
+
+函数保留开头的文本系统消息，首条为用户消息时会在前面加入系统提示。无工具、`tool_choice="none"`、分段系统消息或其他开头角色保持原样。重复应用不会叠加提示。只在确定目标是 Hy4.1 的客户端路径启用，其他配方也可能使用相同的 API 模型名。
+
+要关闭提示，直接发送原始 `payload`。应用仍须核验结构化调用的函数名、参数和执行权限。提示无法保证调用顺序或业务参数正确。不要将正文中的 JSON 当作工具指令执行。

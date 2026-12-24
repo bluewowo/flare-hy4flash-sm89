@@ -69,6 +69,8 @@ bash sm89-hy4-flash/hy41.sh check "$HOME/hy41-tp4"
 bash sm89-hy4-flash/hy41.sh bench "$HOME/hy41-tp4"
 ```
 
+工具调用时，如果模型把函数参数写进普通正文，可启用 [Hy4.1 工具格式提示](sm89-hy4-flash/docs/HY41_TP4.md#工具格式提示)。按请求启用，无需重建核心。
+
 ## Hy4-Flash 双卡及四卡
 
 Hy4 的两种配方均从 [腾讯官方 Hy4 FP8](https://huggingface.co/tencent/Hy4-flash-FP8) 获取原始权重。分别选择一个入口执行。它们默认占用同一端口，不能直接同时启动。
