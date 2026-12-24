@@ -1,19 +1,10 @@
 #!/usr/bin/env python3
-"""Self-reproducible offline optimizer for ANY self-exported Hy4-Flash TP4 FP8 core.
+"""Apply graph optimizations to a locally signed Hy4-Flash FP8 TP4 core.
 
-Applies two independent, verified optimizations and re-signs the core using your
-own local Ed25519 development signing key (no hardcoded 165 hashes or paths):
-  1. Persistent SM89 DSA Indexer kernel (`_sm89_contiguous_logits_tiled_q_kernel`,
-     grid[1]=16) compiled on your local GPU from patched FlashInfer via
-     `prepare_tp2_kernels.persistent_logits`, patched across all `prefill*` graphs.
-  2. `speculative1x3` CUDA Graph DAG parallelization per rank:
-     - 41 Shared-Expert vs routed MoE overlaps
-     - Conflict-free Attention Gate overlaps
-     - 41 MoE Router+TopK vs `down_proj` overlaps
-     using an automatically discovered unreferenced device scratch pool.
-
-Uses hardlinks for all untouched weight blobs (<100 MiB extra disk; original core
-remains intact).
+Compile persistent DSA logits from the same FlashInfer source as the export.
+Stage vision blocks through a double buffer and overlap independent paths in
+the single-request three-row verification graph. Re-sign the modified graphs
+with the original development publisher and hardlink unchanged payloads.
 
 Usage:
   python3 sm89-hy4-flash/scripts/optimize_tp4_core.py \
@@ -203,6 +194,19 @@ def find_unreferenced_scratch_pool(rank, nodes):
     return max(candidates, key=lambda al: al.nbytes)
 
 
+def router_output_index(symbol):
+    """Locate the router logits without rewriting split-K partials or flags."""
+    if "SmallNGemvKernel" in symbol:
+        return 3
+    if "bf16_gemv_tensor_coreTensorCoreGemvKernel" in symbol:
+        return 2
+    return None
+
+
+def disjoint_ranges(left, right):
+    return all(a + n <= b or b + m <= a for a, n in left for b, m in right)
+
+
 def optimize_core(
     orig_core_path: Path,
     dest_dir: Path,
@@ -219,6 +223,8 @@ def optimize_core(
     from ignition.signing import load_key  # noqa: WPS433
 
     c, rt = load_proto_modules(proto_dir)
+    if not __debug__:
+        raise RuntimeError("Graph checks require Python assertions")
     orig_dir = orig_core_path.parent
     if not orig_core_path.is_file():
         raise FileNotFoundError(f"Core manifest not found: {orig_core_path}")
@@ -238,9 +244,9 @@ def optimize_core(
         else:
             raise ValueError("Provide --flashinfer <dir>, --dsa-cubin <file>, or --skip-dsa")
 
-    if dest_dir.exists():
-        shutil.rmtree(dest_dir)
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    if dest_dir.resolve().is_relative_to(orig_dir.resolve()):
+        raise ValueError("Place the optimized core outside the raw core directory")
+    dest_dir.mkdir(parents=True, exist_ok=False)
     for root, _dirs, files in os.walk(orig_dir):
         rel = Path(root).relative_to(orig_dir)
         (dest_dir / rel).mkdir(parents=True, exist_ok=True)
@@ -512,8 +518,11 @@ def optimize_core(
                     return struct.pack("<Q", pool.address + 65536 * idx)
 
                 def fork(first: int, last: int, join: int):
+                    # A nested fork starts at the predecessor of the existing branch.
+                    predecessors = [u for u, v in edges if v == first]
+                    assert len(predecessors) == 1
                     edges.remove((last, last + 1))
-                    edges.add((first - 1, last + 1))
+                    edges.add((predecessors[0], last + 1))
                     edges.add((last, join))
 
                 for i, s in enumerate(syms):
@@ -549,33 +558,51 @@ def optimize_core(
                                 fork(j, j + 2, i + 4)
                                 dec_counts[0] += 1
 
-                        # (B) MoE router + topk ([i-3, i-2]) parallel with down_proj ([i-1]), join at [i]
+                        # The router and expert input projection share an input. The
+                        # tensor-core router puts logits before its split-K scratch.
+                        router = syms[i - 3]
+                        logits = router_output_index(router)
                         if (
-                            i >= 4
+                            i >= 4 and logits is not None
                             and syms[i - 2] == "_route_topk_kernel"
-                            and "SmallNGemvKernel" in syms[i - 3]
                             and "MultiRowTCGemvKernel" in syms[i - 1]
                             and ptr(i - 3) == ptr(i - 1)
-                            and ptr(i - 3, 3) == ptr(i - 2, 0)
+                            and ptr(i - 3, logits) == ptr(i - 2)
                         ):
-                            r_out_addr = int.from_bytes(ptr(i - 3, 3), "little")
-                            tk_tmp_addr = int.from_bytes(ptr(i - 2, 1), "little")
-                            if abs(tk_tmp_addr - r_out_addr) < 1024 * 1024:
-                                dp_out_addr = int.from_bytes(ptr(i - 1, 3), "little")
-                                ids_addr = int.from_bytes(ptr(i - 2, 2), "little")
-                                wts_addr = int.from_bytes(ptr(i - 2, 3), "little")
-                                if (dp_out_addr + 9216 <= ids_addr or ids_addr + 192 <= dp_out_addr) and (
-                                    dp_out_addr + 9216 <= wts_addr or wts_addr + 192 <= dp_out_addr
-                                ):
-                                    replace_ptr(i - 3, ptr(i - 3, 3), slot(4))
-                                    replace_ptr(i - 2, ptr(i - 2, 0), slot(4))
-                                    replace_ptr(i - 2, ptr(i - 2, 1), slot(5))
-                                    fork(i - 3, i - 2, i)
-                                    dec_counts[2] += 1
+                            def address(node, arg):
+                                return int.from_bytes(ptr(node, arg), "little")
+
+                            # Three rows of 512 FP32 logits and 16 selected experts.
+                            # Both transient outputs originally alias projection scratch.
+                            assert abs(address(i-2, 1) - address(i-2, 0)) < 1024 * 1024
+                            assert list(ns[i-2].kernel.grid) == [3, 1, 1]
+                            proj = ns[i-1].kernel
+                            splits = proj.grid[1]
+                            writes = [(address(i-1, 3), 3 * 1536 * 2)]
+                            if splits > 1:
+                                blocks = proj.grid[0]
+                                assert blocks in (48, 96, 192)
+                                writes.extend([(address(i-1, 4), max(blocks, 96) * splits * 512),
+                                               (address(i-1, 5), blocks * 4)])
+                            branch = [(address(i-2, 2), 192), (address(i-2, 3), 192)]
+                            if logits == 2:
+                                blocks, splits, _ = ns[i-3].kernel.grid
+                                assert blocks in (32, 64)
+                                if splits > 1:
+                                    branch.extend([(address(i-3, 3), blocks * splits * 512),
+                                                   (address(i-3, 4), blocks * 4)])
+                            assert disjoint_ranges(writes, branch), "Overlapping router and projection buffers"
+                            for node, arg, index in ((i-3, logits, 4), (i-2, 0, 4), (i-2, 1, 5)):
+                                field = args(node)[arg]
+                                assert len(field.data) in (8, 16)
+                                field.data = slot(index) + field.data[8:]
+                            fork(i - 3, i - 2, i)
+                            dec_counts[2] += 1
 
                     # (C) Conflict-free Attention Gate overlap
                     if (
-                        "SmallNGemvKernel" in s
+                        ("SmallNGemvKernel" in s or
+                         ("MultiRowTCGemvKernel" in s and list(ns[i].kernel.grid) == [512, 1, 1]))
                         and i + 17 < len(syms)
                         and "simt_gemv" in syms[i + 1]
                         and "mul_sigmoid" in syms[i + 17]
@@ -605,6 +632,13 @@ def optimize_core(
             f"decode_overlaps(shared={dec_counts[0]}, attn_gate={dec_counts[1]}, moe_route={dec_counts[2]})",
             flush=True,
         )
+
+        if not skip_vision_dma and vis_dma_patched != 4:
+            raise RuntimeError(f"Rank {sr.rank} expected four vision DMA graphs")
+        if not skip_decode_overlap and (dec_counts[0] != 41 or dec_counts[2] != 41):
+            raise RuntimeError(f"Rank {sr.rank} missing shared expert or router overlap")
+        if not skip_dsa and dsa_total == 0:
+            raise RuntimeError(f"Rank {sr.rank} did not match any DSA nodes")
 
         # Repack ONLY modified rank payload files (hardlinked unchanged weight blobs stay untouched!)
         for old_pid in sorted({rank.resources[j].stored.payload_id for j in changes}):

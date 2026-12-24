@@ -133,8 +133,8 @@ export B12X_ONESHOT_HIER4X2_QUANT=0
 export HF_HUB_OFFLINE=1
 
 if [[ $check == true || $profile != standard ]]; then
-  [[ -x $FLARE_BIN && -s $CORE && -r $CONFIG && -r $TRUST_STORE ]] || {
-    echo "Check the engine, core, configuration and trust store paths" >&2
+  [[ -x $FLARE_BIN && -s $CORE && -r $CONFIG && -r $PUBLISHER ]] || {
+    echo "Check the engine, core, configuration and publisher paths" >&2
     exit 1
   }
 fi

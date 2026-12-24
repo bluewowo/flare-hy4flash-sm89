@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """Standalone GPU-accelerated resumable converter:
-    tencent/Hy4-flash (official FP8) -> Hy4-flash-SM89-FP8 (for 4x RTX 4090 48G TP4)
+    tencent/Hy4-flash-FP8 -> Hy4-flash-SM89-FP8 (for 4x RTX 4090 48G TP4)
 
 What this script converts:
   - Phase 0: Copies tokenizer, config, processor, and chat_template files untouched.
   - Phase 1: Packs all non-expert / non-Engram tensors losslessly into ~3.5 GiB dense
              safetensors shards (or hardlinks them if --reuse-from is provided).
   - Phase 2: Converts 41 layers of routed experts (128x128 block-FP8) into per-expert
-             MXFP8 (E4M3 + UE8M0 K/32 scales) without dropping to 4-bit
-             (typical cosine similarity 0.99961 - 0.99970).
+             MXFP8 (E4M3 + UE8M0 K/32 scales) with an error-minimizing scale choice.
   - Phase 3: Stream-quantizes the 4 BF16 Engram tables (layers 1, 11, 21, 31; width=96)
              into FP8_E4M3_E8M0 (~60.85 GiB total, typical cos ~0.99964) for host-RAM
              serving (or hardlinks them if --reuse-from is provided).
@@ -39,11 +38,11 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from convert_hy4_to_mxfp4 import (
-    FP8_E4M3_MAX,
     cos_cuda,
     dequant_block_fp8_128_cuda,
     link_or_copy,
     prepare_metadata_and_dense,
+    quantize_mxfp8_block32_cuda,
     stream_engram_table_cuda,
     valid_safetensors,
 )
@@ -53,31 +52,20 @@ EXPECTED_EXPERT_KEYS = 512 * 6
 
 def valid_expert_layer(path: Path) -> list[str] | None:
     ks = valid_safetensors(path)
-    return ks if ks is not None and len(ks) == EXPECTED_EXPERT_KEYS else None
+    if not ks or len(ks) != EXPECTED_EXPERT_KEYS:
+        return None
+    with safe_open(str(path), framework="pt", device="cpu") as f:
+        if (f.metadata() or {}).get("scale_rule") != "min_sse_e8m0":
+            return None
+    return ks
 
 
 @torch.no_grad()
 def quantize_mxfp8_rows_cuda(w_f32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """FP32 [B, R, C] -> (E4M3 values [B, R, C], UE8M0 uint8 K/32 scales [B, R, C//32]).
-
-    Matches b12x MXFP8 UE8M0 ceiling power-of-two scaling (no b12x runtime import required).
-    """
-    orig = w_f32.shape
-    chunks = orig[-1] // 32
-    blocked = w_f32.view(*orig[:-1], chunks, 32)
-    max_abs = blocked.abs().amax(dim=-1)
-    nz = max_abs > 0.0
-    ratio = torch.where(nz, (max_abs / FP8_E4M3_MAX).clamp(min=2.0 ** -127), torch.ones_like(max_abs))
-    exp = torch.ceil(torch.log2(ratio)).clamp(-127, 127).to(torch.int32)
-    exp = torch.where(nz, exp, torch.zeros_like(exp))
-    scale_u8 = (exp + 127).to(torch.uint8)
-    scale_f32 = scale_u8.view(torch.float8_e8m0fnu).to(torch.float32)
-    values = torch.where(
-        nz.unsqueeze(-1),
-        (blocked / scale_f32.unsqueeze(-1)).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX),
-        torch.zeros_like(blocked),
-    ).to(torch.float8_e4m3fn)
-    return values.view(*orig[:-1], orig[-1]), scale_u8
+    """Choose the smaller reconstruction error of two adjacent E8M0 scales per group."""
+    shape = w_f32.shape
+    values, scales = quantize_mxfp8_block32_cuda(w_f32.reshape(-1, shape[-1]))
+    return values.view(shape), scales.view(*shape[:-1], shape[-1] // 32)
 
 
 @torch.no_grad()
@@ -198,15 +186,15 @@ def main():
             for i in range(E):
                 ep = f"model.layers.{L}.mlp.experts._e{i}"
                 tensors[f"{ep}.gate_proj.weight"] = gate_w[i]
-                tensors[f"{ep}.gate_proj.weight_scale"] = gate_s[i]
+                tensors[f"{ep}.gate_proj.weight_scale"] = gate_s[i].view(torch.float8_e8m0fnu)
                 tensors[f"{ep}.up_proj.weight"] = up_w[i]
-                tensors[f"{ep}.up_proj.weight_scale"] = up_s[i]
+                tensors[f"{ep}.up_proj.weight_scale"] = up_s[i].view(torch.float8_e8m0fnu)
                 tensors[f"{ep}.down_proj.weight"] = down_w[i]
-                tensors[f"{ep}.down_proj.weight_scale"] = down_s[i]
+                tensors[f"{ep}.down_proj.weight_scale"] = down_s[i].view(torch.float8_e8m0fnu)
 
             out = args.dst / f"model-experts-L{L:02d}.safetensors"
             tmp = out.with_suffix(".safetensors.tmp")
-            save_file(tensors, str(tmp), metadata={"format": "pt", "expert_format": "mxfp8_e8m0_k32"})
+            save_file(tensors, str(tmp), metadata={"format": "pt", "expert_format": "mxfp8_e8m0_k32", "scale_rule": "min_sse_e8m0"})
             tmp.replace(out)
             for k in tensors:
                 new_wm[k] = out.name
@@ -245,6 +233,11 @@ def main():
         metrics["engram"][str(L)] = {"rows": rows, "cos": round(cos_e, 6)}
         print(f"  [GPU] Engram L{L:02d} done in {time.time()-t_e:.1f}s -> {out_name} (rows={rows}, cos={cos_e:.6f})", flush=True)
 
+    if args.layers != "1-41":
+        print("Partial conversion. Run the complete layer range to publish an index.")
+        return
+    if len(expert_layers) != 41 or len(engram_keys) != 4 or len(new_wm) != 127991:
+        raise ValueError("Expected 41 routed layers, 4 Engram tables and 127991 output tensors")
     total_bytes = sum((args.dst / name).stat().st_size for name in sorted(set(new_wm.values())))
     (args.dst / "model.safetensors.index.json").write_text(
         json.dumps({"metadata": {"total_size": total_bytes}, "weight_map": new_wm}, indent=2) + "\n"

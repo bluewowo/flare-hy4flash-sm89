@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate a rank-aware CUDA VMM flare.placement.json for ANY self-exported Hy4-Flash TP4 core.
+"""Generate CUDA VMM placement rules for the exported Hy4-Flash TP4 core.
 
 Reads the core's SignedRank allocations, PreparedWeightCatalog tensor offsets,
 and vision execution buffers directly from model.safetensors — no hardcoded
@@ -8,7 +8,7 @@ device-XX names or 165-specific SHA-256 digests.
 Usage:
   python3 sm89-hy4-flash/scripts/generate_tp4_placement.py \
     --core /path/to/exported-core/model.safetensors \
-    --profile fast-vision-600k \
+    --profile v2-dma \
     -o /path/to/flare.placement.json
 """
 
@@ -52,47 +52,24 @@ def decompress_zstd(raw: bytes, decoded_nbytes: int) -> bytes:
 
 
 def load_proto_modules(proto_dir: Path | None = None):
-    """Compile helios/proto/{core,runtime_core}.proto on the fly if not already cached."""
-    if proto_dir is None:
-        repo_root = Path(__file__).resolve().parents[2]
-        proto_dir = repo_root / "helios/proto"
-    core_proto = proto_dir / "core.proto"
-    rt_proto = proto_dir / "runtime_core.proto"
-    if not core_proto.is_file() or not rt_proto.is_file():
-        raise FileNotFoundError(f"Missing proto files in {proto_dir}")
+    """Read the checkout's descriptors without importing generated files from a shared cache."""
+    from types import SimpleNamespace
+    from google.protobuf import descriptor_pb2, message_factory
 
-    key = hashlib.sha256(core_proto.read_bytes() + rt_proto.read_bytes()).hexdigest()[:12]
-    cache_dir = Path(tempfile.gettempdir()) / f"flare_hy4_pb2_{key}"
-    if not (cache_dir / "core_pb2.py").is_file() or not (cache_dir / "runtime_core_pb2.py").is_file():
-        protoc = shutil.which("protoc")
-        if not protoc:
-            raise RuntimeError("protoc not found in PATH; install protobuf-compiler")
-        tmp_dir = Path(tempfile.mkdtemp(prefix="flare_pb2_build_"))
-        try:
-            subprocess.run(
-                [
-                    protoc,
-                    f"-I{proto_dir}",
-                    f"--python_out={tmp_dir}",
-                    str(rt_proto),
-                    str(core_proto),
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            for fn in ("runtime_core_pb2.py", "core_pb2.py"):
-                shutil.copy2(tmp_dir / fn, cache_dir / fn)
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-
-    if str(cache_dir) not in sys.path:
-        sys.path.insert(0, str(cache_dir))
-    import core_pb2  # type: ignore
-    import runtime_core_pb2  # type: ignore
-
-    return core_pb2, runtime_core_pb2
+    directory = (proto_dir or Path(__file__).resolve().parents[2] / "helios/proto").resolve()
+    protoc = shutil.which("protoc")
+    if not protoc:
+        raise RuntimeError("Install protobuf-compiler to read the core schema")
+    with tempfile.TemporaryDirectory(prefix="flare-proto-") as tmp:
+        out = Path(tmp) / "schema.pb"
+        subprocess.run([protoc, "--experimental_allow_proto3_optional", f"-I{directory}",
+                        f"--descriptor_set_out={out}", "runtime_core.proto", "core.proto"],
+                       check=True, cwd=directory)
+        schema = descriptor_pb2.FileDescriptorSet.FromString(out.read_bytes())
+    messages = message_factory.GetMessages(schema.file)
+    return tuple(SimpleNamespace(**{name.removeprefix(prefix): cls for name, cls in messages.items()
+                                    if name.startswith(prefix)})
+                 for prefix in ("flare.core.", "flare.runtime."))
 
 
 def inner_aligned_mib(start_bytes: int, end_bytes: int) -> tuple[int, int]:

@@ -1,202 +1,139 @@
-# Part 2：四卡 4× RTX 4090 48G（TP4 FP8 `chunk=8192`）完整部署与深度优化指南
+# Hy4-Flash FP8 四卡八并发部署手册
 
-> **2026-12-16 V2 ULTIMATE 重大升级**（已全面合入 `export_tp4_fp8.sh`、`optimize_tp4_core.py`、`generate_tp4_placement.py --profile v2-dma`）：
-> 1. **原地同字节 `MXFP8 K/32 → K=128 FP8 + FP32 Scale` 重排 + W8A8 NoAtomic MoE（`SM89_PREFILL_FP8_MOE=1`）**：0 额外权重显存，`M=8192` 单层 MoE 提速 **2.03×**（`5.04 → 2.48 ms/L`，41 层每 8K chunk 省 `105 ms`），全量叠加 Dense Hybrid FP8 V2（`SM89_PREFILL_FP8_DENSE=1`），**实测 Prefill 峰值冲至 `13,301.5 tok/s`（+27.9%），220K `12,412 tok/s`，291K 仍达 `12,207 tok/s`**；
-> 2. **27-block 视觉双缓冲 DMA 预取 + 全量 `890 MiB` 视觉主机映射（`--profile v2-dma`）**：**GPU KV 上下文反超跃升至 `661,504` tokens（较旧版 `607K` 多 +54.3K）**，同时 **6 张 `1024×1024` 多图识图仅 `2.60s`（`0.43s/图`，较无预取提速 5.57×）**；
-> 3. **Decode 保持顶尖**：单路 **`192.8–205.0 tok/s`**（`speculative1x3 11.46 ms/rd`），130K 尾部换题复用 **`9.81s → 0.75s`**。详见 [SM89_UNLOCK_660TF_TUNING.md](SM89_UNLOCK_660TF_TUNING.md)。
+`sm89-hy4-flash/tp4.sh` 把构建、转换、导出、优化、签名验证和启动串成一次操作。文中命令都在克隆的仓库根目录运行。保留 Git 元数据，构建脚本从当前提交导出运行时源码，避免将未提交的本地改动编入引擎。
 
-本方案在 **4 张同 PCIe Switch 的 RTX 4090 48G（192 GiB VRAM）** 上彻底告别 4-bit 量化，将全部 41 层 512 专家保留为 **FP8（默认 V2 原地 `K=128 FP32 Scale` / 兼容原版 `MXFP8 K/32`）**，通过自研 Triton MoE (`sm89_fp8_moe.py`) + Hybrid FP8 Dense (`sm89_prefill_fp8_dense.py`) 叠加全套 Stage-2 离线优化包，实现：
+## 主机准备
 
-- **GPU 共享 KV 池**：**`607,232` tokens**（`2,372` 页 · `19.1 GiB` · `240` 个共享快照槽 + `56 GiB` Host 前缀缓存，另有 `597,760` 极速视觉档与 `706,304` 极限容量档可选）；
-- **Prefill 吞吐**：`12K–220K` 稳定 **`10,026–10,584 tok/s`**（5/5 NIAH 命中），`512K` **`9,187 tok/s`**，`603.6K`（99.4% 贴上限）**`8,877 tok/s`** 零报错；
-- **Decode 吞吐**：单路中文木构 1,024 tokens 中位 **`160.76 tok/s`**（`11.38 ms/rd`，3/3 SHA-256 逐位一致），深度思考算术 **`213.2 tok/s`**，短文单路 **`187.3 tok/s`**，2 并发 **`310.7 tok/s`**，4 并发 **`425.6 tok/s`**；
-- **长材料尾部换题复用**：`42K` 首字 `3.79s → 0.751s`，`130K` 首字 **`12.26s → 0.801s`**（**15.3× 提速**，改前文正确失效）；
-- **双图 `1024×1024` 高清视觉**：默认 `fast-vision-600k` 档 **`0.99–1.07s`**（命中前缀缓存 **`0.143s`**），`fast-vision`（`597,760` KV）档 **`0.48–0.56s`**，完整保留 `16384` patch 能力。
+- 单机 Linux x86-64，四张 SM89 RTX 4090 48 GB。每卡启动前至少空闲 46 GiB。用 `nvidia-smi topo -m` 查看拓扑，优先选择同一个 PCIe 交换机上的卡。脚本用 PyTorch 检查十二个有向 P2P 连接。四张独立可见的卡仍可能缺少互访能力。
+- 容量按原始文件约 267 GiB、转换检查点约 214 GiB、导出核心及临时分片、构建依赖和缓存估算。同一块盘建议预留 1 TiB。工作目录内必须能创建硬链接。主机需容纳约 61 GiB Engram 表、默认 64G 前缀缓存和编译及运行时开销。建议内存至少 256 GiB，预留更多空间可减少导出期间的换页。此为容量规划建议，未验证最低内存。
+- 复现环境使用 Ubuntu 24.04、595.71.05 驱动、CUDA Toolkit 13.0、Python 3.12、PyTorch 2.14.1+cu132 和 Rust 1.94.1。系统 Toolkit 与 PyTorch 的 CUDA 运行库版本分别列出。先装好驱动、完整 Toolkit 和 rustup，确认当前用户能使用 GPU。
+- 在 Ubuntu 24.04 上准备工具。其他发行版安装对应软件包。构建、导出与服务都使用同一普通用户。设置足够的文件描述符上限，服务管理器中也要设置。不要用 sudo 运行导出脚本。
 
----
-
-## 1. 为什么四卡 FP8 比双卡 MXFP4 既更准又更快？
-
-一个关键的显存带宽几何巧合：
-- **TP2 MXFP4**：每卡专家中间维 `I_local = 768`，每权重 `0.5 B` → 单专家体积 `768 × 1536 × 3 × 0.5 ≈ 1.74 MiB`；
-- **TP4 MXFP8**：每卡专家中间维 `I_local = 384`（减半），每权重 `1.0 B`（翻倍） → 单专家体积 `384 × 1536 × 3 × 1.0 ≈ 1.74 MiB`！
-
-每卡每个 token 读取的活跃专家字节数相同，但 4 卡将 Attention、稠密层和分片词表（`708 → 177 MiB/卡`）再次减半、总算力与显存带宽翻倍，因此做到：**全 FP8 路由精度 + `607K` GPU KV + Prefill 破万 + Decode 更快**。
-
----
-
-## 2. 2026-12-15 深度优化点位详解（7 项实装优化）
-
-| # | 优化点位 | 改动位置与机理 | 实测收益 |
-|---|---|---|---|
-| **1** | **导出层省显存组合** | `export_tp4_fp8.sh` 开启 `--online-mxfp8` + `HY4_SHARDED_EMBEDDING=1` + `--mtp-only --mtp-draft-tokens 2 --no-mtp-adaptive-verification`（36 张 CUDA Graph，ELF64 栈裁剪 `1024 B → 64 B`） | 无 VMM 映射时 `chunk=8192` 即达 **`552,960` KV**（相对早期 `1319` 基线 `473,088` 提升 `+79,872`） |
-| **2** | **Rank 感知 CUDA VMM 显存映射** | [`helios-tp4-reuse-and-rank-placement.patch`](../patches/helios-tp4-reuse-and-rank-placement.patch) 在 `helios/src/runtime_core/mod.rs` 扩展 `rank: Option<usize>` 字段，支持不同 rank 独立命名（TP4 实测 Rank 0/1/3 主权重块为 `device-38`，Rank 2 为 `device-39`），通过 CUDA VMM 保持 Graph 虚拟地址不变，把冷/低频区段映到 NUMA 0 主机物理内存 | 保持 64 MiB 硬安全余量（实测空余 `92–100 MiB/卡`）前提下，提供三档映射：`fast-vision`（`356 MiB/卡` → `597,760` KV）、**`fast-vision-600k`（`422 MiB/卡` → `607,232` KV）**、`max-kv`（`1,208 MiB/卡` → `706,304` KV） |
-| **3** | **Prefill DSA 稀疏索引持久化内核** | 核验原始 `_sm89_contiguous_logits_tiled_q_kernel` 的 `.text` 字节与参考 cubin 一致后，离线将 4 卡全部 11 张预填充图（`prefill128..prefill8192`）共 `7,200` 处/卡内核调用替换为持久化版本并将 `grid[1]` 收拢为 `16`（与 TP2 持久化索引内核同源） | `12K–220K` Prefill 从 `9,030–9,330 tok/s` 跃升至 **`10,026–10,584 tok/s`**，5/5 NIAH 100% 命中；`512K` `9,187 tok/s`，`603.6K` `8,877 tok/s` |
-| **4** | **`speculative1x3` 图内并行重叠** | 复用未占用 `device-21`（1,116 MiB）空闲槽位，为每卡 `speculative1x3` 注入 **41 组共享专家与路由分支重叠** + **15 处无冲突 Attention Gate 重叠** + **41 组 MoE Router+TopK 与 `down_proj` 重叠**，在汇合点前保持严格依赖 | `wood 1024` 单路 Decode 达 **`160.76 tok/s`**（`11.38 ms/rd`，3/3 SHA-256 逐位一致），`high` 思考算术 **`213.2 tok/s`**，2 并发 **`310.7 tok/s`**，4 并发 **`425.6 tok/s`** |
-| **5** | **长材料尾部换题前缀复用** | [`helios-tp4-reuse-and-rank-placement.patch`](../patches/helios-tp4-reuse-and-rank-placement.patch) 在 `helios/src/scheduler/checkpoints.rs` 新增 `reusable_chunk_end()`：对带消息边界纯文本，末段剩余 `≥ max(32768, 4×chunk)` 时在末尾问题前保存完整 `8,192` 整数倍分块快照（至少留尾 `1,024` tokens） | `42K` 换题首字 `3.79s → 0.751s`（命中 `32,782` tok）；`130K` 换题首字 **`12.26s → 0.801s`**（命中 `114,702` tok，**15.3× 提速**）；修改前文自动失效重算 |
-| **6** | **匿名 Engram 映射与 16 并发加载** | [`helios-tp4-reuse-and-rank-placement.patch`](../patches/helios-tp4-reuse-and-rank-placement.patch) 在 `helios/src/engram/reader.rs` 将 Linux 60.9 GiB Engram 表改为 2 MiB 对齐 `MAP_PRIVATE \| MAP_ANONYMOUS` + `MADV_HUGEPAGE`，加载器由 `4×4 MiB` 升至 `16×8 MiB` | `Pss_Shmem` 从 `61 GiB` 降至 `0.58 GiB`，60.9 GiB Engram 读入仅 **`19.9s`** |
-| **7** | **14 桶 `128..8192` 启动自动预热** | [`warm_tp4_8192.py`](../scripts/warm_tp4_8192.py) 服务就绪后发送 14 档短请求覆盖 `prefill128..prefill8192` 分块桶，检测到活动请求立即让路 | 全量预热 `14/14` 仅耗时 **`5.38s`**，完成调度器代价建模并激活前缀复用路径 |
-
-### VMM 映射三档对比（每卡卸载区间均 2 MiB 对齐，保留 `64 MiB` 硬安全余量）
-
-| 档位 | 配置文件 | 每卡卸载到主机 RAM 的区间 | 每卡卸载量 | **GPU KV 容量** | 快照槽 | 实测空余显存 | 双图 `1024²` 视觉 |
-|---|---|---|---:|---:|---:|---:|---:|
-| 无 VMM 基线 | — | 无 | `0 MiB` | `552,960`（`2,160` 页） | `219` | `104 MiB` | `~0.4s` |
-| `--fast-vision` | [`tp4-fp8-fast-vision.placement.json`](../config/tp4-fp8-fast-vision.placement.json) | `embed [0,176)` + `pos_embed [40228,40264)` + `device-26 (48)` + `device-27 (96)` | `356 MiB` | `597,760`（`2,335` 页） | `236` | `98–100 MiB` | **`0.48–0.56s`** |
-| **`--fast-vision-600k`（生产推荐）** | [`tp4-fp8-fast-vision-600k.placement.json`](../config/tp4-fp8-fast-vision-600k.placement.json) | 上述 + `conv0_w + conv2_w`（合并 `[40228,40330)`）；27 层 ViT 块 100% 留显存 | `422 MiB` | **`607,232`（`2,372` 页 · `19.1 GiB`）** | **`240`** | **`92–94 MiB`** | **`0.99–1.07s`**（缓存命中 `0.143s`） |
-| `--max-kv` | [`tp4-fp8-max-kv.placement.json`](../config/tp4-fp8-max-kv.placement.json) | `embed [0,176)` + 全部视觉权重 `[40228,41116)` + `device-26/27` | `1,208 MiB` | **`706,304`（`2,759` 页 · `22.2 GiB`）** | **`279`** | `86 MiB` | `19.9s`（纯文本极限档） |
-
-> 注：以上偏移量对应 `ad102-tp4-202612150949` / `0949-opt` 导出核心的固定设备分配（Rank 0/1/3 为 `device-38` `41,126 MiB`，Rank 2 为 `device-39` `41,126 MiB`）。若你自行重新导出核心，请先检查每 rank 的权重块名称和张量偏移，再按需调整 `placement.json`。
-
----
-
-## 3. 硬件拓扑铁律（必须同 PCIe Switch！）
-
-4 卡 TP4 对通信拓扑极度敏感，**切忌按序号盲选 `0,1,2,3`**！请先执行：
 ```bash
+sudo apt-get update
+sudo apt-get install -y git build-essential cmake ninja-build nasm pkg-config curl ca-certificates \
+  libssl-dev liburing-dev libzstd-dev protobuf-compiler python3.12-dev python3.12-venv
+rustup toolchain install 1.94.1
+export RUSTUP_TOOLCHAIN=1.94.1
+export CUDA_HOME=/usr/local/cuda
+export PATH="$CUDA_HOME/bin:$PATH"
+nvcc --version
+rustc --version
+protoc --version
+ulimit -Hn
 nvidia-smi topo -m
-lspci -t
 ```
-务必选出**挂在同一颗 PCIe Switch（如单颗 PEX88096）下的 4 张卡**（例如 8 卡机上同板组常见为 `0,1,6,7`）。导出与服务脚本统一遵循：
-- `CUDA_VISIBLE_DEVICES=<物理4卡序号>`（如 `0,1,6,7`）；
-- Ignition / Flare 命令行参数固定传相对序号 `--gpus 0,1,2,3`。
 
----
+首次构建需要访问 GitHub、Cargo、PyPI 和 PyTorch 的 cu132 wheel 源。未提供权重目录时还需要访问 Hugging Face。下载凭证按各服务的官方方式在本机配置，切勿写入仓库。
 
-## 4. 完整复现与启动路径
-
-### 4.1 路径 A（推荐）：任意机器 100% 从零自复现 Stage 1 + Stage 2
-
-不需要我们的二进制或参考核心哈希！任何拥有 4× RTX 4090 48G 的机器都可以用自己编译的引擎和本地开发密钥完整跑通全部 7 项优化：
+## 一条命令部署
 
 ```bash
-# 1. 搭建基础环境
-export WORK_DIR=/data/flare-hy4-work
-bash sm89-hy4-flash/scripts/setup_env.sh
-
-# 2. 应用 TP4 增强补丁（Rank 感知 VMM + 尾部换题复用 + 匿名 Engram）并编译自用引擎
-git apply sm89-hy4-flash/patches/helios-tp4-reuse-and-rank-placement.patch
-cargo build --release --bin flare --manifest-path flare-cli/Cargo.toml
-cp target/release/flare "$WORK_DIR/flare-tp4-opt"
-
-# 3. 离线转换权重（官方 FP8 -> SM89 MXFP8）并导出 TP4 FP8 核心（PREFILL_CHUNK=8192）
-python sm89-hy4-flash/converters/convert_hy4_to_mxfp8.py \
-  --src /data/models/Hy4-flash \
-  --dst /data/models/Hy4-flash-SM89-FP8 \
-  --device cuda:0
-export CKPT=/data/models/Hy4-flash-SM89-FP8
-export CUDA_VISIBLE_DEVICES=0,1,2,3   # 优先选同 PCIe Switch 的 4 张卡
-bash sm89-hy4-flash/scripts/export_tp4_fp8.sh
-
-RAW_CORE="$WORK_DIR/cores/models/Hy4-flash-SM89-FP8/<exported-core-dir>/model.safetensors"
-
-# 4. 【Stage 2-a】为你的自导出核心自动生成专属 VMM 映射（零硬编码 device-XX 名称）
-#    可选 --profile: fast-vision-600k（推荐，约 +52K KV，~1.0s 双图）| fast-vision（+44K KV，~0.5s）| max-kv（+150K KV）
-python3 sm89-hy4-flash/scripts/generate_tp4_placement.py \
-  --core "$RAW_CORE" \
-  --profile fast-vision-600k \
-  -o "$WORK_DIR/flare-tp4-opt.placement.json"
-
-# 5. 【Stage 2-b】离线编译持久化 DSA (grid[1]=16) + 注入 speculative1x3 重叠并用本地密钥重签（仅额外占 <100 MiB 磁盘）
-python3 sm89-hy4-flash/scripts/optimize_tp4_core.py \
-  --core "$RAW_CORE" \
-  --out "$(dirname "$RAW_CORE")-opt" \
-  --signing-key "$WORK_DIR/development-signing-key.pem" \
-  --flashinfer "$WORK_DIR/src/flashinfer"
-# 若本地 Triton 小版本略有差异导致参考 .text 不一致，可加 --skip-ref-text-check；
-# 若只想先做 speculative1x3 图重叠，可加 --skip-dsa。
-
-OPT_CORE="$(dirname "$RAW_CORE")-opt/model.safetensors"
-
-# 6. 用 --custom-profile 启动（不强校验参考机器 SHA-256，使用正确的 --prefix-cache-memory）
-#    ⚠️ 128 GiB RAM 机器请务必设为 PREFIX_CACHE_MEMORY=16G 或 24G（Engram 常驻已占 60.9 GiB）！
-export FLARE_BIN="$WORK_DIR/flare-tp4-opt"
-export PREFIX_CACHE_MEMORY=64G   # 128 GiB RAM 机器改为 16G 或 24G
-bash sm89-hy4-flash/scripts/serve_tp4_fp8.sh "$OPT_CORE" --custom-profile --check
-bash sm89-hy4-flash/scripts/serve_tp4_fp8.sh "$OPT_CORE" --custom-profile
-
-# 7. 就绪后执行 14 桶（128..8192）前缀复用预热
-python3 sm89-hy4-flash/scripts/warm_tp4_8192.py
+export CUDA_VISIBLE_DEVICES=0,1,2,3
+W="$HOME/hy4-tp4"
+bash sm89-hy4-flash/tp4.sh up "$W"
 ```
 
-#### 128 GiB RAM / 非同 PCIe Switch 机器适配说明
-- **128 GiB 主机内存**：常驻 Engram 表占 `60.9 GiB`，**严禁**将 `PREFIX_CACHE_MEMORY` 设为 `64G`（会触发主机 OOM），请设为 **`16G`–`24G`**；`fast-vision-600k` 的 VMM 4 卡合计仅额外占用 **`1.65 GiB` 主机 RAM**，128 GiB 机器可放心开启并直接将 GPU KV 扩到 **600K+**。
-- **非同 PCIe Switch 4 卡拓扑**：VMM 扩容（`600K+` KV）与持久化 DSA 索引（Prefill 破万级提速）均为本地显存/单卡算子优化，**跨 Switch 一样能 100% 吃满收益**；仅 Decode 绝对 tok/s 会受跨 Switch AllReduce 延迟影响略低于同板 PEX88096，但 `speculative1x3` 图内重叠依然有效。
+已有官方权重时，改用 `bash sm89-hy4-flash/tp4.sh up "$W" /models/Hy4-flash-FP8`。四卡机器通常用默认编号。八卡机器可显式选择四卡，脚本内的逻辑序号始终是 0、1、2、3。不要在运行中改变卡序。工作目录需独占，权限 0700，路径固定，放在仓库外。避免使用含空格或冒号的构建路径。
 
-### 4.2 路径 B：使用参考构建产物（严格 SHA-256 校验）
+| 可设置项 | 默认值 | 作用 |
+| --- | --- | --- |
+| `JOBS` | 12 | Cargo 并行编译数 |
+| `COMPILE_WORKERS` | 4 | 导出期间的 CPU 编译进程数 |
+| `TP4_CHECKPOINT_DIR` | 工作目录下的 checkpoint | 独立的转换目录，首次必须为空，与原始权重分开 |
+| `PREFIX_CACHE_MEMORY` | 64G | 主机前缀缓存预算，内存紧张时可降低 |
+| `FLARE_HOST` / `FLARE_PORT` | 127.0.0.1 / 8075 | 默认仅本机访问，局域网服务应配合防火墙或鉴权网关 |
 
-若复用与下表 SHA-256 逐位一致的参考引擎与签名核心，可用 `--fast-vision-600k` / `--fast-vision` / `--max-kv` 做严格摘要核验启动：
+## 自动完成的构建与补丁
 
-| 构件 | 实测 SHA-256 |
-|---|---|
-| 优化引擎 `flare-hy4-tp4`（`v0.7.3` + `helios-tp4-reuse-and-rank-placement.patch`） | `982427e0c0b0aac6e7a7cbd42e5003cb384658648f7c6c8f5f3cf744fbc68707` |
-| 优化核心清单 `model.safetensors`（`0949-opt`，含持久化 DSA + `speculative1x3` 重叠） | `6b42e9493aea2e16ae0d8b51af6fa9c7f8a2ccc3fac492063f832b9b4e098657` |
-| `tp4-fp8-fast-vision-600k.placement.json`（默认生产，`607,232` KV） | `2b6b9b501a47211d9cb12269752b3cb66f3f6084b3b091911218ea71de727659` |
-| `tp4-fp8-fast-vision.placement.json`（极速视觉，`597,760` KV） | `d793554ae248bf20e70d0a5f19da963e42c8758738c11365913a99b67c7699a0` |
-| `tp4-fp8-max-kv.placement.json`（极限容量，`706,304` KV） | `588985acd47ab0bd2f2770f08b9a9c3c46d8095faf1dde1df9a93834ce43b64c` |
+脚本 `scripts/setup_tp4.sh` 以本仓库内的 `sm89-hy4-flash/` 为基准读取补丁，克隆的依赖放在工作目录的 `src/`。无需切分支或手工逐个打补丁。
+
+| 组件 | 来源 | 本地变更 |
+| --- | --- | --- |
+| Python Ignition | [hughmadden/hyperflare-inference 543d9c5](https://github.com/hughmadden/hyperflare-inference/tree/543d9c55b5d853f6bd629a7d6759c59dc423aec1) | `ignition-hy4-543d9c5.patch` 补齐 Engram、视觉行换行处理及对应协议 |
+| 原生导出扩展 | [hughmadden/hyperflare-inference 3627402](https://github.com/hughmadden/hyperflare-inference/tree/3627402b0d56f75592bf176ea3527df41d314052) | `ignition-exporter-3627402-ad102.patch` 支持 AD102 导出，用 maturin 编译到独立的 native 目录 |
+| Hy4 模型配方 | [hughmadden/hyperflare-recipes 0defd0d](https://github.com/hughmadden/hyperflare-recipes/tree/0defd0de8ba0525adf8867f78dd6c8b942c14946) | 依次应用 `hyperflare-recipes-sm89-hy4.patch` 和 `hyperflare-recipes-sm89-v2-fp8-unlock.patch`，放入 `kernels/` 的三个 SM89 内核文件 |
+| FlashInfer | [hughmadden/flashinfer 9bf6648](https://github.com/hughmadden/flashinfer/tree/9bf66487cd30170a4925821261eb2cfd4d34020f) | `flashinfer-sm89-hy4.patch` 适配 DSA 和 MXFP8，初始化 cutlass、cccl、spdlog 子模块及 b12x 导入路径 |
+| Flare CLI 及 Helios | 本仓库提交中的 Rust 源码 | `helios-tp4-reuse-and-rank-placement.patch` 启用显存复用和分 rank 的主机映射，Cargo 使用锁文件构建 |
+
+Python 准备层和原生扩展使用各自的提交。替换其中一个会改变接口或计算图布局。脚本在开始转换前检查五个模块的实际导入路径，防止意外载入全局安装的同名模块。工作目录绑定这组版本。升级时用新的工作目录构建，保留可用的原目录便于回退。
+
+## 权重和计算图
+
+1. 从 [tencent/Hy4-flash-FP8 的固定修订](https://huggingface.co/tencent/Hy4-flash-FP8/tree/c658d020bd502f2d388328caf73dbda42668de54) 读取配置、模板、分词器、索引和 148 个 safetensors 分片。检查配置、处理器配置、索引的 SHA-256，以及各分片与索引中的 2,199 个张量名。该检查不覆盖全部权重数据字节。
+2. `converters/convert_hy4_to_mxfp8.py` 重新打包普通张量。对 41 层各 512 个路由专家，按原始 128×128 块尺度还原，拆出 gate、up、down，每 32 个 K 方向元素在相邻的两个 E8M0 尺度中选重建平方误差较小的一组，保存 E4M3 值和 E8M0 尺度。四张 Engram 表分块转换。此步骤会引入量化误差，抽样余弦相似度只能发现明显异常。
+3. `scripts/export_tp4_fp8.sh` 导出 TP4，文本并发 8，图像并发 1，预填充块长 8,192，开启在线 MXFP8、分片 embedding、SM89 混合稠密投影与 MoE 预填充内核。PCIe 集合通信使用 `i6_ring`。DFly2 每轮最多提两枚草稿，关闭自适应验证。验证行预算 48，容纳批次 8 × 宽度 3。仅改变服务命令无法把四路核心扩展成八路。
+4. `scripts/optimize_tp4_core.py` 在同一文件系统用硬链接复用未改动的文件，改动的图与内核存入独立文件。它编译并对比 DSA logits 内核，缩小 K 方向执行网格，在单路三行验证图中重叠共享专家与路由计算，并对 27 层视觉权重安排双缓冲 DMA。若符号、内核指令、依赖关系或临时空间不符合预期，停止构建并检查原因。
+5. `scripts/generate_tp4_placement.py` 逐 rank 读取分配表和张量偏移，按 2 MiB 对齐生成 `bin/flare.placement.json`，用于 embedding、视觉权重与视觉缓冲区。保持它与同目录的 `flare` 可执行文件配套。启动使用 throughput 调度，KV 按设备内存确定容量，Engram 表放主机内存。前缀缓存预算不代表每路都拥有同样大小的独享上下文。
+
+## 本机签名和信任
+
+首次运行在工作目录生成 `ignition.toml`，由原生发布者接口创建权限受限的 `development-signing-key.pem` 和仅含公钥的 `development-publisher.json`。脚本核对 Ed25519 公私钥是否匹配。备份时把私钥与公开材料分开加密保管，禁止将整个工作目录推到 GitHub。请勿复用把私钥写进 JSON 的历史脚本。
+
+导出与图优化使用同一把本机密钥。优化后更新资源摘要、rank 和部署承诺、核心标识并重新签名。脚本对原始核心及优化核心分别验证一份核心签名、一份部署签名和四份 rank 签名，逐卡检查并发与图规格。启动时只向 Flare 传入当前发布者的公钥指纹和本地信任文件路径。首次使用允许 Flare 创建 `trust.toml`。脚本自动接受本机开发发布者，工作目录只应包含本人构建的内容。公钥校验无法证明陌生来源的构建者值得信任。
+
+不同机器的私钥、核心摘要和内存布局可以不同。当前入口用自建核心的配置启动，不需要作者的摘要白名单。Flare 的 `--bypass-performance-check` 用于跳过性能资格检查，签名、图校验和运行测试仍然执行。
+
+## 验收、重启和故障恢复
+
+服务运行后在另一个终端设置 `W="$HOME/hy4-tp4"` 并进入同一仓库。使用非默认端口时也要导出 `FLARE_PORT`。
 
 ```bash
-export WORK_DIR=/data/flare-hy4-work
-export CUDA_VISIBLE_DEVICES=0,1,2,3   # 同 PCIe Switch 4 卡
-export FLARE_BIN="$WORK_DIR/tp4-fp8-opt/flare-hy4-tp4"
-CORE="$WORK_DIR/cores/models/hy4-fp8-sm89/ad102-tp4-202612150949-opt/model.safetensors"
-
-# 映射文件需放在引擎同目录且命名为 <executable>.placement.json
-cp sm89-hy4-flash/config/tp4-fp8-fast-vision-600k.placement.json \
-   "$WORK_DIR/tp4-fp8-opt/flare-hy4-tp4.placement.json"
-
-# 预检（校验引擎/映射/核心摘要及版本）
-bash sm89-hy4-flash/scripts/serve_tp4_fp8.sh "$CORE" --fast-vision-600k --check
-
-# 正式启动（throughput 调度 + 固定 width=3 + 无 PRL 预留）
-bash sm89-hy4-flash/scripts/serve_tp4_fp8.sh "$CORE" --fast-vision-600k
-
-# 就绪后运行 14 桶（128..8192）前缀缓存预热
-python3 sm89-hy4-flash/scripts/warm_tp4_8192.py
+bash sm89-hy4-flash/tp4.sh check "$W"
+curl -fsS http://127.0.0.1:8075/v1/models
+bash sm89-hy4-flash/tp4.sh bench "$W"
 ```
 
-导出脚本已内置两项 48G 防坑保护：
-1. `TORCHINDUCTOR_MAX_AUTOTUNE_GEMM_BACKENDS=ATEN` + `CONV_BACKENDS=ATEN`：避免编译子进程对超大视觉/Prefill 辅助矩阵做 Triton 融合压测 OOM，同时 100% 保留 `b12x` 默认调优；
-2. 显式 `unset PYTORCH_CUDA_ALLOC_CONF`：严禁开启 `expandable_segments:True`，防止最后一步 `export_capture` 因 VMM 指针属性校验失败。
+`check` 不占 GPU，检查优化后签名、图、映射文件和引擎版本。`bench` 要求本机服务空闲，用 High 算术、1/4/8 路不同提示的流式文本、红蓝两张独立图片验证完整链路。每路最多 512 个输出 token，吞吐按服务端返回的总输出 token 除以第一路发出至最后一路收完的墙钟时间。每 50 ms 采样 `flare_active_requests`，八路时必须观察到八个活跃槽。仅看到八个 HTTP 成功无法排除排队。基础检查不代表全面的准确率、长文本或稳定性评估。
 
----
+前台运行按 Ctrl+C 停止。`serve` 只加载已生成的服务文件，无需重新下载或量化。需要将构建和运行分开时使用 `setup` 仅安装并编译，`build` 一直执行到生成签名核心和映射文件。三者沿用相同的工作目录参数。已有完整产物时重复执行 `up` 会复用它，替换权重或改配方请使用其他目录。
 
-## 5. 完整实测成绩（4× RTX 4090 48G 同板 PEX88096，`0949-opt`）
+| 症状 | 排查方法 |
+| --- | --- |
+| 缺 `b12x`、找错模型或导出参数不识别 | 检查子模块拉取、可访问的固定提交、Python 3.12 和本地模块路径。使用统一入口，避免全局 ignition 命令。 |
+| 原始目录不匹配 | 检查 FP8 固定修订的原始配置、分片、模板与索引，排除 Git LFS 指针和未完成下载。不要混入 BF16、MXFP4 或四卡成品核心。 |
+| 密钥缺失、权限过宽、公私钥不配对 | 恢复原工作目录的密钥和公开配置，核对所有者，私钥权限 0600。密钥丢失且需要重新签名时，用新的私有目录重新导出。 |
+| 转换中止 | 用同一源目录、同一命令重试，脚本复用完整分片。请保留原始目录到导出和验收完成。 |
+| 导出失败或显存不足 | 确认四张卡都空闲并具备全互联 P2P，检查系统内存、临时空间和锁页上限。并发上限或 chunk 变化需要重新捕获。 |
+| 图签名或指令不匹配 | 核对 Triton、FlashInfer、两个 Ignition 提交和补丁。保留日志，不要强行跳过指令校验。原始核心已通过校验时 `raw-core.txt` 会指向它，重试沿用这份导出。 |
+| 重启失败 | 保留 `bin/`、`optimized/`、本机公开配置、信任文件、工作目录和 Python 环境。请勿单独拷走 model.safetensors。 |
 
-### 5.1 常规解码、思考与并发吞吐
+## 实测条件和限制
 
-| 测试项 | 实测数据 | 备注 |
-|---|---|---|
-| 中文木构 1,024-tok 单路（3 次中位） | **`160.76 tok/s`**（`11.38 ms/rd`） | 3/3 输出 SHA-256 `35e75c07aa5f` 逐位一致 |
-| 深度思考算术（`high`，772 tok） | **`213.2 tok/s`**（TTFT `86 ms`） | 计算正确 |
-| 短文 256-tok 单路（`no_think`） | **`169.2 tok/s`** | `fast-vision-600k` 实测 |
-| 并发 Decode `C=1 / C=2 / C=4`（各 512 tok） | **`187.3 / 310.7 / 425.6 tok/s`** | 单路均速 `191.0 / 160.7 / 117.4 tok/s` |
-| 长材料尾部换题复用 `42K` | 冷读 `3.790s` → 换题 **`0.752s / 0.751s`** | 命中 `32,782` tok；改前文 `3.790s` 正确失效 |
-| 长材料尾部换题复用 `130K` | 冷读 `12.259s` → 换题 **`0.806s / 0.801s`** | 命中 `114,702` tok（**15.3×**）；改前文 `11.757s` 正确失效 |
-| 双图 `1024×1024` 识图（`fast-vision-600k`） | **`1.068s`（冷）/ `0.992s`（换序）/ `0.143s`（缓存命中）** | 2,154 prompt tok，红蓝顺序 100% 准确 |
-| 双图 `1024×1024` 识图（`fast-vision` `597K`） | **`0.562s` / `0.476s`** | 红蓝顺序 100% 准确 |
+2026-12-24 在一台配备四张参与推理的 RTX 4090 48 GB 的主机上，用预先下载的腾讯 FP8 分片、独立 Python 虚拟环境、公开仓库的固定提交和本机开发签名完成导出。主机有可复用的 Cargo 依赖缓存，转换时原始分片和检查点位于大容量 tmpfs。用普通 SSD 时按实际 I/O 速度预留时间。未在另一台独立主机或 24 GB 版显卡上复测。
 
-### 5.2 NIAH 长上下文检索（12K–220K，5/5 命中）
+| 工作 | 实测 |
+| --- | ---: |
+| 41 层专家、普通张量、Engram 转换 | 375.6 秒，约 215 GiB，49 个分片，127,991 个张量 |
+| 构建图目录 | 226.8 秒，50 个规格 |
+| 内核准备与调优 | 880.8 秒，827 项就绪，4,669 次候选测量，563 次编译 |
+| 四个编译进程编译前向计算 | 1,252.4 秒 |
+| 载入与预热编译结果 | 305.2 秒 |
+| 原生核心打包 | 453.2 秒，成品约 222 GiB，包含约 61 GiB Engram |
+| 服务装载 | 约 86 秒，四卡合计上传 180 张图 |
 
-| 档位 | Prompt Tokens | Cached | TTFT | Prefill 速度 | 命中 |
-|---|---:|---:|---:|---:|---|
-| 12K | 13,354 | 0 | 1.33 s | **10,026.4 tok/s** | `True` |
-| 30K | 33,304 | 0 | 3.27 s | **10,189.8 tok/s** | `True` |
-| 60K | 66,554 | 14 | 6.42 s | **10,369.5 tok/s** | `True` |
-| 120K | 133,054 | 14 | 12.93 s | **10,293.1 tok/s** | `True` |
-| 220K | 220,454 | 14 | 21.97 s | **10,035.0 tok/s** | `True` |
+首次导出期间 CPU 编译可能持续数十分钟。可观察工作目录中 `kernel-cache/forwards` 和 `kernel-cache/triton` 文件的更新时间，结合进程 CPU 使用率判断进度。图目录每个 rank 有 11 种 prefill、15 种投机验证、4 种视觉和 20 种维护规格。运行时上传数单独计量。
 
-### 5.3 `fast-vision-600k` 连续流式压测（`32K → 603.6K`，99.4% 满窗，零卡顿）
+每个 rank 的图优化命中 7,200 个 DSA 节点、4 张视觉图、41 处共享专家和 41 处路由重叠，另有 12 处门控路径符合独立执行条件。算子调优可能选择不同的路由内核。`SmallNGemvKernel` 的 logits 位于从零起算的参数 3，BF16 `TensorCoreGemvKernel` 则位于 2。脚本按符号选择输出，核对 Top-K 输入、split-K 临时区与计数器，嵌套分支从实际前驱分叉。若遇到未识别的布局会拒绝生成优化核心。保留原始签名核心便于在明确布局后重试。
 
-| 档位 | Prompt Tokens | TTFT | Prefill 速度 | Decode 速度 | 流式最大 token 间隔 |
-|---|---:|---:|---:|---:|---:|
-| 32K | 31,443 | 3.07 s | **10,251 tok/s** | **182.3 tok/s** | 13.4 ms |
-| 64K | 62,838 | 5.94 s | **10,584 tok/s** | **181.4 tok/s** | 13.8 ms |
-| 128K | 125,651 | 11.96 s | **10,505 tok/s** | **172.3 tok/s** | 14.6 ms |
-| 256K | 251,254 | 24.89 s | **10,093 tok/s** | **184.2 tok/s** | 14.8 ms |
-| 384K | 376,880 | 39.67 s | **9,500 tok/s** | **163.6 tok/s** | 15.4 ms |
-| 512K | 502,483 | 54.70 s | **9,187 tok/s** | **174.3 tok/s** | 15.8 ms |
-| 580K | 569,197 | 62.22 s | **~9,148 tok/s** | — | HTTP 200 |
-| **603.6K** | **603,560** | **67.99 s** | **~8,877 tok/s** | — | HTTP 200（GPU `49–52°C`，零降频） |
+每卡映射到主机的范围共 1,208 MiB，设备 KV 预算约 5.09 GiB。四卡共享 636,160 token，252 个共享快照槽。更换驱动、拓扑、固件或内核选择可能改变容量。相同测试机上，历史四路配方约有 66 万 token。选择八路增加了执行与缓存管理的显存需求。
 
-> 局限与说明：本仓库提供全部源码级补丁、通用 VMM 映射生成脚本（`generate_tp4_placement.py`）和本地离线优化重签工具（`optimize_tp4_core.py`），不直接分发编译后的引擎二进制、模型权重或开发签名私钥；`--fast-vision-600k` 等严格参考预设仅用于核对参考构件，自编译环境请使用 `--custom-profile`。匿名 Engram 映射在当前 Linux 内核下实测 `Pss_Shmem` 从 `61 GiB` 降至 `0.58 GiB`，`AnonHugePages` 仍为 `0 kB`，对推理吞吐无负面影响。
+| 文本并发 | 每轮合计输出 | 首次聚合吞吐 | 首次 TTFT 中位数 | 重复运行聚合吞吐 |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 512 | 197.1 tok/s | 56.9 ms | 200.9 tok/s |
+| 4 | 2,048 | 438.6 tok/s | 101.8 ms | 457.8 tok/s |
+| 8 | 4,096 | 620.8 tok/s | 56.4 ms | 639.7 tok/s |
+
+使用 `no_think`、温度 0、流式接口。首轮八路耗时 6.598 秒，较同轮四路聚合吞吐高约 41.5%。第二轮重复同一批短提示。各档提示组合有差异，两轮结果仅用于部署验收。High 算术、红蓝单图、工具名和 JSON 参数均通过。另用 2、6、8 路同时回显不同随机识别码，16 条全部正确。
+
+使用 `TP4_BENCH_LONG=1 bash sm89-hy4-flash/tp4.sh bench "$W"` 可追加五档长文检索。随机日志中间插入一个核对码，单路流式请求，按服务端输入数除以首 token 等待时间计算有效预填充。各次随机内容长度可能略有差异。以下为相同方法的一次记录。
+
+| 输入 token | 已缓存 | TTFT | 有效预填充 tok/s | 核对码 |
+| ---: | ---: | ---: | ---: | --- |
+| 13,354 | 0 | 1.07 s | 12,499 | 命中 |
+| 33,304 | 0 | 2.51 s | 13,289 | 命中 |
+| 66,554 | 0 | 4.95 s | 13,438 | 命中 |
+| 133,054 | 14 | 10.06 s | 13,231 | 命中 |
+| 220,454 | 14 | 17.15 s | 12,855 | 命中 |
+
+本次未压满整个 KV 池，未验证八路同时输入超长材料，也未做长时间稳定性和整套能力评测。八并发用于增加同时服务的请求数，单路速度和总吞吐须分开解读。

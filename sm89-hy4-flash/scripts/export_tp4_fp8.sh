@@ -1,24 +1,11 @@
 #!/usr/bin/env bash
-# Part 2: Export Hy4-Flash SM89 FP8 native core for 4x RTX 4090 48G (TP4)
-#
-# Profiles (via PREFILL_CHUNK):
-#   - PREFILL_CHUNK=8192 (default, Speed profile):
-#       ~556,032 GPU KV tokens (+56 GiB RAM), 9,834 t/s Prefill, 444.3 t/s HW / 403.2 t/s E2E (C=4)
-#   - PREFILL_CHUNK=4096 (Max-Context profile):
-#       ~648,000+ GPU KV tokens (+56 GiB RAM), ~9,200-9,400 t/s Prefill, identical 444.3 t/s Decode!
-#
-# Usage:
-#   export WORK_DIR=/path/to/flare-hy4-work
-#   export CKPT=/path/to/Hy4-flash-SM89-FP8
-#   export CUDA_VISIBLE_DEVICES=0,1,2,3   # Pick 4 GPUs on the same PCIe switch (e.g. PEX88096)!
-#   bash sm89-hy4-flash/scripts/export_tp4_fp8.sh
-
+# The TP4 driver supplies the converted checkpoint and the local signing configuration.
 set -euo pipefail
 
-WORK_DIR="${WORK_DIR:?Set WORK_DIR to your setup_env.sh workspace}"
+WORK_DIR="${WORK_DIR:?Set WORK_DIR to your private workspace}"
 CKPT="${CKPT:?Set CKPT to your converted Hy4-flash-SM89-FP8 directory}"
 CFG="${CFG:-$WORK_DIR/ignition.toml}"
-IGNITION="${IGNITION:-$(which ignition)}"
+IGNITION="${IGNITION:-}"
 
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
@@ -55,11 +42,12 @@ if [[ -d "$WORK_DIR/exporter-overlay/ignition" ]]; then
   export PYTHONPATH="$WORK_DIR/exporter-overlay${PYTHONPATH:+:$PYTHONPATH}"
 fi
 
-exec "$IGNITION" export "$CKPT" \
+if [[ -n "$IGNITION" ]]; then runner=("$IGNITION"); else runner=(python -m hyperflare_recipes.cli); fi
+exec "${runner[@]}" export "$CKPT" \
   --config "$CFG" \
   --repo-id local/hy4-flash-sm89-fp8 \
   --gpus 0,1,2,3 \
-  --max-concurrency "${MAX_CONCURRENCY:-4}" \
+  --max-concurrency "${MAX_CONCURRENCY:-8}" \
   --prefill-chunk-size "${PREFILL_CHUNK:-8192}" \
   --image-concurrency "${IMAGE_CONCURRENCY:-1}" \
   --autotune-effort "${AUTOTUNE_EFFORT:-default}" \

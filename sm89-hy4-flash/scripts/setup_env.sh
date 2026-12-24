@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end automated setup for Hy4-Flash on SM89 (RTX 4090 48G)
+# Legacy TP2 setup for Hy4-Flash on SM89 (RTX 4090 48G)
 #
 # What this script does:
 #   1. Builds the Flare v0.7.3 + Hy4-Flash Rust serving binary (`flare`) from this repo.
@@ -7,7 +7,7 @@
 #        - timothysu/hyperflare-inference @ 3627402 (ignition + flare_heliopause) + AD102 patch
 #        - hughmadden/flashinfer @ 9bf66487 + SM89 dsa_indexer & unswizzled MXFP8 patch
 #        - hughmadden/hyperflare-recipes @ 0defd0d + Hy4-Flash SM89 recipe & Triton kernels
-#   3. Generates $WORK_DIR/ignition.toml and a local development publisher signing key.
+#   3. Writes the local configuration. Ignition creates the publisher on export.
 #
 # Prerequisites:
 #   - Linux x86_64, CUDA Toolkit 12.8+ / 13.x (nvcc in PATH, CUDA_HOME set)
@@ -93,34 +93,13 @@ cp -f "$PACK_DIR/kernels/sm89_fp8_moe.py" "$REC_SRC/hyperflare_recipes/component
 cp -f "$PACK_DIR/kernels/sm89_prefill_fp8_dense.py" "$REC_SRC/hyperflare_recipes/components/sm89_prefill_fp8_dense.py"
 "$PYTHON_BIN" -m pip install --no-build-isolation --no-deps -e "$REC_SRC"
 
-echo "=== [5/5] Generate ignition.toml and local development publisher key ==="
+echo "=== [5/5] Generate ignition.toml ==="
 if [[ ! -f "$WORK_DIR/ignition.toml" ]]; then
   sed "s|/path/to/flare-work|$WORK_DIR|g" "$PACK_DIR/config/ignition.example.toml" > "$WORK_DIR/ignition.toml"
 fi
-if [[ ! -f "$WORK_DIR/development-publisher.json" ]]; then
-  "$PYTHON_BIN" - "$WORK_DIR/development-publisher.json" << "PY"
-import base64, json, os, sys
-from pathlib import Path
-try:
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-    from cryptography.hazmat.primitives.serialization import Encoding, PrivateFormat, PublicFormat, NoEncryption
-    sk = Ed25519PrivateKey.generate()
-    priv = list(sk.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption()))
-    pub = list(sk.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw))
-    Path(sys.argv[1]).write_text(json.dumps({
-        "name": "local-development",
-        "private_key": priv,
-        "public_key": pub,
-    }, indent=2) + "\n")
-    print(f"  Generated local publisher key: {sys.argv[1]}")
-except Exception as e:
-    print(f"  NOTE: Could not auto-generate Ed25519 key ({e}); run 'ignition keygen' manually.", file=sys.stderr)
-PY
-fi
-
 echo ""
 echo "✅ Setup complete!"
 echo "   WORK_DIR      : $WORK_DIR"
 echo "   Flare binary  : $WORK_DIR/flare"
 echo "   Ignition conf : $WORK_DIR/ignition.toml"
-echo "   Next: convert official Hy4-flash weights with sm89-hy4-flash/converters/ and run export_tp2_mxfp4.sh or export_tp4_fp8.sh."
+echo "   Next: convert official Hy4-flash weights with sm89-hy4-flash/converters/ and run export_tp2_mxfp4.sh."
