@@ -818,12 +818,12 @@ mod tests {
         let (legacy_catalog, legacy_core) = decode_fixture(4, 24, true, true);
         let legacy = decode(legacy_catalog, &archive, &[legacy_core], 0, 4).unwrap();
         assert_eq!(legacy.tables[0].heads, 24);
-        let legacy_staging = crate::engram::staging_bytes(&legacy, 16384).unwrap();
+        let legacy_staging = crate::engram::staging_bytes(&legacy, 16384, 1).unwrap();
 
         let (compact_catalog, compact_core) = decode_fixture(4, 6, true, true);
         let compact = decode(compact_catalog, &archive, &[compact_core], 0, 4).unwrap();
         assert_eq!(compact.tables[0].heads, 6);
-        let compact_staging = crate::engram::staging_bytes(&compact, 16384).unwrap();
+        let compact_staging = crate::engram::staging_bytes(&compact, 16384, 1).unwrap();
         // 4x fewer staged payload bytes per frame (99.0 MiB -> 24.75 MiB at 16,384 tokens).
         assert_eq!(legacy_staging, 2 * (103_809_024 + 4));
         assert_eq!(compact_staging, 2 * (25_952_256 + 4));

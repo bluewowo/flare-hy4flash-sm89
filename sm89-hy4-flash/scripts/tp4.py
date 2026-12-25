@@ -134,7 +134,7 @@ def check_index(path, count, files, *, tp=4):
     print(f"Checked {len(wm)} indexed tensors in {len(expected)} files at {path}", flush=True)
 
 
-def verify(work, path, tp=4, *, max_width=3):
+def verify(work, path, tp=4, *, max_width=3, fixed_tp2=False):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     from generate_tp4_placement import load_proto_modules
     from optimize_tp4_core import digest, sig_msg
@@ -166,9 +166,11 @@ def verify(work, path, tp=4, *, max_width=3):
             and sorted(s.rank for s in m.ranks) == list(range(tp)), f"Missing TP{tp} rank")
     require(max_width == 3 or (max_width == 5 and tp == 4), "Unknown verification width")
     batches = (1, 2, 4) if tp == 2 else (1, 2, 4, 6, 8)
-    required = {f"speculative{batch}x{width}" for batch in batches for width in range(1, max_width + 1)}
+    require(not fixed_tp2 or (tp == 2 and max_width == 3), "Expected TP2 with two drafts")
+    widths = (3,) if fixed_tp2 else tuple(range(1, max_width + 1))
+    required = {f"speculative{batch}x{width}" for batch in batches for width in widths}
     required.update(f"{op}{b}" for op in ("resume", "init", "restore", "snapshot") for b in batches)
-    required.update(f"prefill{n}" for n in (128, 256, 512, *range(1024, 8193, 1024)))
+    required.update(f"prefill{n}" for n in (128, 256, 512, *range(1024, 4097 if fixed_tp2 else 8193, 1024)))
     required.update(f"vision{n}" for n in (256, 1024, 4096, 16384))
     for sr in m.ranks:
         pk.verify(sr.signature, sig_msg(m, 3, sr.rank, sr.body))
@@ -179,7 +181,7 @@ def verify(work, path, tp=4, *, max_width=3):
         names = {g.name for g in rank.graphs}
         require(rank.execution.max_active == batches[-1], f"Rank {sr.rank} has max_active={rank.execution.max_active}")
         require(required <= names, f"Missing graphs {sorted(required - names)}")
-    print(f"Verified {tp+2} signatures, {tp} ranks, max_active={batches[-1]} and draft widths 1 through {max_width}", flush=True)
+    print(f"Verified {tp+2} signatures, {tp} ranks, max_active={batches[-1]} and verification widths {widths}", flush=True)
     return m.signer.hex()
 
 

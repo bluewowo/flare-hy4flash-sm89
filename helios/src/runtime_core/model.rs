@@ -924,7 +924,7 @@ impl NativeModel {
                 .ok_or_else(|| invalid("embedding tables lack a consuming graph"))
         }).collect::<Result<Vec<_>>>()?;
         let staging_bytes = engram.iter().zip(&engram_tokens).try_fold(0u64,
-            |total, ((index, _), tokens)| total.checked_add(crate::engram::staging_bytes(index, *tokens)?)
+            |total, ((index, ranks), tokens)| total.checked_add(crate::engram::staging_bytes(index, *tokens, ranks.len())?)
                 .ok_or_else(|| invalid("embedding staging exceeds the memory budget")))?;
         let prepared: crate::model::PreparedContract =
             serde_json::from_value(server_config["model_contract"].clone())
@@ -1420,6 +1420,10 @@ impl NativeModel {
                         for (group, ((index, ranks), tokens)) in groups.into_iter().enumerate() {
                             let first = ranks[0];
                             let context = model.ranks[first].context as usize;
+                            // Preserve the group order used by Binding::rank, including subgroups.
+                            let rank_contexts: Vec<_> = ranks.iter()
+                                .map(|&local| model.ranks[local].execution_context() as usize)
+                                .collect();
                             let device = devices[first];
                             handles.push(
                                 thread::Builder::new()
@@ -1428,7 +1432,7 @@ impl NativeModel {
                                         crate::engram::Shared::new(
                                             index,
                                             direct_files,
-                                            ranks.len(),
+                                            &rank_contexts,
                                             tokens,
                                             context,
                                             device,

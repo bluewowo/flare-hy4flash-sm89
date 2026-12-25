@@ -73,6 +73,9 @@ if [[ ! -d runtime ]]; then
     tree=$(mktemp -d "$work/runtime.XXXXXXXX")
     git -C "$root" archive HEAD | tar xf - -C "$tree"
     (cd "$tree" && git apply "$pack/patches/helios-tp4-reuse-and-rank-placement.patch")
+    if [[ ${1:-} == hy41-tp2-mxfp4-4096 ]]; then
+        (cd "$tree" && git apply "$pack/patches/helios-hy41-tp2.patch")
+    fi
     mv "$tree" runtime
 fi
 if [[ ! -x bin/flare ]]; then

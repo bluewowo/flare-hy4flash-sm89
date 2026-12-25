@@ -929,6 +929,12 @@ impl Stream {
         self.allocate_host(nbytes, 3)
     }
 
+    /// A stream wait must use a word allocated by the waiting CUDA context.
+    pub(crate) fn mapped_host_buffer_on(&self, context: usize, nbytes: usize) -> Result<PinnedHost> {
+        // SAFETY: NativeModel releases Engram buffers before destroying rank contexts.
+        unsafe { self.driver.with_context(context, || self.mapped_host_buffer(nbytes)) }
+    }
+
     fn allocate_host(&self, nbytes: usize, flags: u32) -> Result<PinnedHost> {
         let mut ctx: Handle = std::ptr::null_mut();
         self.driver
@@ -1448,6 +1454,10 @@ pub(crate) struct PinnedHost {
 }
 
 impl PinnedHost {
+    pub(crate) fn owner_context(&self) -> usize {
+        self.context
+    }
+
     pub(crate) fn address(&self) -> usize {
         self.handle
     }

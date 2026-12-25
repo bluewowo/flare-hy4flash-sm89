@@ -1112,10 +1112,9 @@ fn table_staging_bytes(
         .checked_mul(heads)
         .and_then(|n| n.checked_mul(max_tokens))
         .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
-    // Matches `engram::staging_bytes` (`STAGING_FRAMES = 2`, 4-byte readiness slot per frame).
+    // Shared payloads count once per host. Each local rank owns its readiness words.
     payload
-        .checked_add(4)
-        .and_then(|n| n.checked_mul(2))
+        .checked_mul(2)
         .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))
 }
 
@@ -1196,6 +1195,13 @@ fn extract_engram_profile(
                     heads,
                     max_tokens_all_ranks,
                 )?;
+                if staging != 0 {
+                    for rank in rank_profiles.iter_mut() {
+                        rank.engram.staging_bytes = rank.engram.staging_bytes
+                            .checked_add(crate::engram::READY_BYTES_PER_RANK)
+                            .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
+                    }
+                }
                 profile.shared_staging_bytes = profile
                     .shared_staging_bytes
                     .checked_add(staging)
@@ -1252,7 +1258,11 @@ fn extract_engram_profile(
                     .ok_or_else(|| invalid("resident embedding tables exceed the memory budget"))?;
                 let heads = rank_engram_heads(rank, table);
                 let tokens = rank_engram_max_tokens(rank);
-                let staging = table_staging_bytes(weight_row_bytes, scale_row_bytes, heads, tokens)?;
+                let mut staging = table_staging_bytes(weight_row_bytes, scale_row_bytes, heads, tokens)?;
+                if staging != 0 {
+                    staging = staging.checked_add(crate::engram::READY_BYTES_PER_RANK)
+                        .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
+                }
                 rank_profile.engram.staging_bytes = rank_profile
                     .engram
                     .staging_bytes
@@ -3706,6 +3716,7 @@ mod tests {
             unpart.engram.shared_weight_bytes
                 + unpart.engram.shared_scale_bytes
                 + unpart.engram.shared_staging_bytes
+                + unpart.ranks.iter().map(|r| r.engram.staging_bytes).sum::<u64>()
         );
 
         // Partitioned TP2 splits weights/scales across rank 0 and rank 1 (~53.6 GiB per rank).

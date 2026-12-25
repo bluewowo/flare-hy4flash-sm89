@@ -138,12 +138,13 @@ def check_long():
 
 def main():
     tp = int(sys.argv[1]) if len(sys.argv) > 1 else 4
+    chunk = int(sys.argv[2]) if len(sys.argv) > 2 else 8192
     with open_local("/v1/models") as resp:
         models = json.load(resp)["data"]
     if len(models) != 1 or models[0]["id"] != "Hy4-Flash":
         raise RuntimeError("Expected the dedicated Hy4-Flash endpoint")
     settings = models[0]["flare"]
-    if settings["max_concurrency"] != tp * 2 or settings["prefill_chunk_size"] != 8192:
+    if settings["max_concurrency"] != tp * 2 or settings["prefill_chunk_size"] != chunk:
         raise RuntimeError(f"Wrong service for TP{tp}. Check FLARE_PORT and the selected core")
     print("Hy4-Flash", settings["max_concurrency"], "slots, shared KV", models[0]["max_model_len"])
     if "1290" not in chat("计算 29*31 + 17*23，最后只写整数。", 2048, "high")[-1].replace(",", ""):

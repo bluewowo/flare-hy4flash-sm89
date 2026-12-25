@@ -315,7 +315,7 @@ impl PreparedTables {
             shared: Shared::with_readers(
                 self.index.clone(),
                 readers,
-                1,
+                &[manifest.context],
                 tokens,
                 manifest.context,
                 manifest.device,

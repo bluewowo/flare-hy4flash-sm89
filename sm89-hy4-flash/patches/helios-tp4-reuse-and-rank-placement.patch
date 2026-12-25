@@ -11,7 +11,7 @@
  const PARALLEL_GATHER_MIN_ROWS: usize = 2048;
  const MAX_GATHER_THREADS: usize = 16;
  const PREFETCH_DISTANCE: usize = 8;
-@@ -226,11 +226,49 @@
+@@ -226,10 +226,48 @@
  struct ResidentMapping {
      address: usize,
      nbytes: usize,
@@ -21,7 +21,7 @@
  
  #[cfg(unix)]
  impl ResidentMapping {
-     #[cfg(target_os = "linux")]
++    #[cfg(target_os = "linux")]
 +    fn new_anonymous(nbytes: usize, thp: ThpAdvice) -> Result<Self> {
 +        const HUGE: usize = 2 << 20;
 +        let raw_nbytes = nbytes.saturating_add(HUGE);
@@ -57,10 +57,9 @@
 +        Ok(mapping)
 +    }
 +
-+    #[cfg(target_os = "linux")]
+     #[cfg(target_os = "linux")]
      fn open_readonly_view(file: &File) -> std::io::Result<File> {
          File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))
-     }
 @@ -290,7 +328,7 @@
              }
              format!("map resident embedding table: {error}")
@@ -79,19 +78,82 @@
      }
  }
  
-@@ -600,12 +638,15 @@
+@@ -387,9 +425,9 @@
+         progress: Option<&Phase>,
+     ) -> Result<Self> {
+         if let [seg] = plane.segments.as_slice() {
+-            return Self::load_with_progress(&files[seg.file], plane, thp, progress);
+-        }
+-        Self::initialize(plane, thp, |address, _, _| {
++            return Self::load_with_progress(&files[seg.file], plane, thp, progress, false);
++        }
++        Self::initialize(plane, thp, false, |address, _, _| {
+             let mut destination = 0usize;
+             for seg in &plane.segments {
+                 let end = destination
+@@ -471,7 +509,7 @@
+ 
+     #[cfg(test)]
+     pub(super) fn load(file: &File, plane: &Plane) -> Result<Self> {
+-        Self::load_with_progress(file, plane, ThpAdvice::Default, None)
++        Self::load_with_progress(file, plane, ThpAdvice::Default, None, true)
+     }
+ 
+     fn load_with_progress(
+@@ -479,12 +517,13 @@
+         plane: &Plane,
+         thp: ThpAdvice,
+         progress: Option<&Phase>,
++        shareable: bool,
+     ) -> Result<Self> {
+         let [seg] = plane.segments.as_slice() else {
+             return Err("single-file resident load requires a single-segment plane".into());
+         };
+         let seg_offset = seg.offset;
+-        Self::initialize(plane, thp, |address, extent, required| {
++        Self::initialize(plane, thp, shareable, |address, extent, required| {
+             let skip = (seg_offset % BLOCK as u64) as usize;
+             let offset = seg_offset - skip as u64;
+             std::thread::scope(|scope| -> Result<()> {
+@@ -534,7 +573,7 @@
+         if plane.resident_skip() != 0 {
+             return Err("assembled embedding planes must start at offset zero".into());
+         }
+-        Self::initialize(plane, ThpAdvice::Default, |address, _, _| {
++        Self::initialize(plane, ThpAdvice::Default, true, |address, _, _| {
+             let mut destination = 0usize;
+             for (file, offset, nbytes) in segments {
+                 let end = destination
+@@ -574,6 +613,7 @@
+     fn initialize(
+         plane: &Plane,
+         thp: ThpAdvice,
++        shareable: bool,
+         fill: impl FnOnce(usize, usize, usize) -> Result<()>,
+     ) -> Result<Self> {
+         #[cfg(windows)]
+@@ -600,12 +640,21 @@
              }
              // The descriptor is newly created and owned exclusively until published.
              let backing = unsafe { File::from_raw_fd(descriptor) };
-+            #[cfg(not(target_os = "linux"))]
-             backing
-                 .set_len(extent as u64)
-                 .map_err(|e| format!("size resident embedding table: {e}"))?;
+-            backing
+-                .set_len(extent as u64)
+-                .map_err(|e| format!("size resident embedding table: {e}"))?;
++            // Readers in other processes must map the populated file itself.
++            if shareable || !cfg!(target_os = "linux") {
++                backing
++                    .set_len(extent as u64)
++                    .map_err(|e| format!("size resident embedding table: {e}"))?;
++            }
              backing
          };
 -        #[cfg(unix)]
 +        #[cfg(target_os = "linux")]
-+        let storage = ResidentMapping::new_anonymous(extent, thp)?;
++        let storage = if shareable {
++            ResidentMapping::new(&backing, extent, true, thp)?
++        } else {
++            ResidentMapping::new_anonymous(extent, thp)?
++        };
 +        #[cfg(all(unix, not(target_os = "linux")))]
          let storage = ResidentMapping::new(&backing, extent, true, thp)?;
          #[cfg(unix)]

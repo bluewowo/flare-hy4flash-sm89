@@ -38,9 +38,9 @@ def signature(l, e=512):
     }
 
 
-def validate(p, keys):
+def validate(p, keys, metadata=meta):
     with safe_open(str(p), framework="pt", device="cpu") as f:
-        assert f.metadata() == meta and set(f.keys()) == set(keys)
+        assert f.metadata() == metadata and set(f.keys()) == set(keys)
         for k, (d, shape) in keys.items():
             t = f.get_slice(k)
             assert t.get_shape() == shape and t.get_dtype() == d, k
@@ -76,7 +76,7 @@ def atomic(path, data):
     tmp.replace(path)
 
 
-def layer(src, wm, l, path):
+def layer(src, wm, l, path, codec, metadata):
     prefix = f"model.layers.{l}.mlp.experts."
     gu, dn = prefix + "gate_up_proj", prefix + "down_proj"
     tmp = path.with_suffix(".partial")
@@ -85,10 +85,10 @@ def layer(src, wm, l, path):
         safe_open(src / wm[dn], framework="pt", device="cpu") as b,
     ):
         assert a.keys() == [gu] and b.keys() == [dn]
-        tensors, metrics = convert(l, a.get_tensor(gu), b.get_tensor(dn))
-        save_file(tensors, tmp, metadata=meta)
+        tensors, metrics = codec.convert(l, a.get_tensor(gu), b.get_tensor(dn))
+        save_file(tensors, tmp, metadata=metadata)
         del tensors
-    validate(tmp, signature(l))
+    validate(tmp, codec.signature(l), metadata)
     tmp.replace(path)
     return metrics
 
@@ -121,14 +121,21 @@ def engram(src, wm, l, path):
     return {prefix + k: path.name for k in ("weight", "scale")}
 
 
-def prepare(src, dst):
+def prepare(src, dst, fp4=False):
+    if fp4:
+        from fp4 import experts as codec
+
+        metadata = dict(codec.META, source=REV)
+    else:
+        codec = sys.modules[__name__]
+        metadata = meta
     assert src != dst and not src.is_relative_to(dst) and not dst.is_relative_to(src)
     wm = source(src)
     assert len(wm) == 1968
     dst.mkdir(parents=True, exist_ok=True)
     ready = dst.parent / "ready.json"
     marker = dst.parent / "origin.json"
-    spec = {"source": REV, "src": str(src), "checkpoint": str(dst), "format": meta["expert_format"]}
+    spec = {"source": REV, "src": str(src), "checkpoint": str(dst), "format": metadata["expert_format"]}
     if marker.exists():
         assert json.loads(marker.read_text()) == spec
     else:
@@ -137,19 +144,19 @@ def prepare(src, dst):
     if ready.exists():
         from verify_input import check_ready
 
-        check_ready(dst)
+        check_ready(dst, fp4)
         return
     out = {}
     converted = set()
     for l in range(1, 42):
         p = dst / f"model-experts-L{l:02}.safetensors"
-        proof = dst.parent / f"experts-{l:02}.json"
+        proof = dst.parent / (f"L{l:02}.json" if fp4 else f"experts-{l:02}.json")
         if not (p.exists() and proof.exists()):
-            atomic(proof, layer(src, wm, l, p))
-        validate(p, signature(l))
-        out.update({k: p.name for k in signature(l)})
+            atomic(proof, layer(src, wm, l, p, codec, metadata))
+        validate(p, codec.signature(l), metadata)
+        out.update({k: p.name for k in codec.signature(l)})
         converted.update(f"model.layers.{l}.mlp.experts." + k for k in ("gate_up_proj", "down_proj"))
-        print("K128", l, "/ 41", flush=True)
+        print(metadata["expert_format"], l, "/ 41", flush=True)
     for l in (1, 11, 21, 31):
         out.update(engram(src, wm, l, dst / f"model-engram-L{l:02}.safetensors"))
         converted.add(f"model.layers.{l}.engram_layer.multi_head_embedding.embedding.weight")
@@ -170,15 +177,15 @@ def prepare(src, dst):
             tmp.replace(p)
         assert p.stat().st_size == SIZES[n]
     assert (
-        len(out) == 127842
+        len(out) == (2136 if fp4 else 127842)
         and len(set(out.values())) == 91
         and set(out.values()) == {p.name for p in dst.glob("*.safetensors")}
     )
     total = sum((dst / n).stat().st_size for n in set(out.values()))
     atomic(dst / idx, {"metadata": {"total_size": total}, "weight_map": out})
-    atomic(ready, dict(source=REV, mode=meta["expert_format"], checkpoint=str(dst), bytes=total))
-    print("K128 checkpoint", total, flush=True)
+    atomic(ready, dict(source=REV, mode=metadata["expert_format"], checkpoint=str(dst), bytes=total))
+    print(metadata["expert_format"], "checkpoint", total, flush=True)
 
 
 if __name__ == "__main__":
-    prepare(Path(sys.argv[1]).resolve(), Path(os.environ["CKPT"]).resolve())
+    prepare(Path(sys.argv[1]).resolve(), Path(os.environ["CKPT"]).resolve(), "--fp4" in sys.argv[2:])

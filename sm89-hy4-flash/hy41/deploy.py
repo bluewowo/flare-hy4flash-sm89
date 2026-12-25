@@ -1,4 +1,4 @@
-"""Prepare a locally signed Hy4.1 core with all five DFly2.1 verification widths."""
+"""Prepare a locally signed Hy4.1 core for the selected tensor parallel degree."""
 
 import json
 import os
@@ -12,7 +12,13 @@ from verify_input import check_ready
 HERE = Path(__file__).resolve().parent
 
 
+FP4 = sys.argv[2:] == ["--fp4"]
+TP = 2 if FP4 else 4
+
+
 def verify(work, path):
+    if FP4:
+        return verify_tp4(work, path, tp=2, fixed_tp2=True)
     return verify_tp4(work, path, max_width=5)
 
 
@@ -24,9 +30,12 @@ def build(work):
         if not raw_file.exists():
             ckpt = Path(os.environ["CKPT"]).resolve()
 
-            check_ready(ckpt)
+            check_ready(ckpt, FP4)
             os.environ.update(CKPT=str(ckpt), CFG=str(work / CONFIG))
-            run("bash", HERE / "export.sh", "--speculative-token-capacity", "48")
+            if FP4:
+                run("bash", HERE / "fp4/export.sh")
+            else:
+                run("bash", HERE / "export.sh", "--speculative-token-capacity", "48")
             candidates = list((work / "cores/models").glob("*/*/model.safetensors"))
             require(len(candidates) == 1, f"Expected one exported core in {work / 'cores/models'}")
             verify(work, candidates[0])
@@ -38,8 +47,11 @@ def build(work):
             target = Path(tmp) / "signed"
             run(
                 sys.executable,
-                SCRIPTS / "optimize_tp4_core.py",
-                "--simt-small-projection",
+                *(
+                    [HERE / "fp4/optimize.py"]
+                    if FP4
+                    else [SCRIPTS / "optimize_tp4_core.py", "--simt-small-projection"]
+                ),
                 "--core",
                 raw,
                 "--out",
@@ -52,27 +64,28 @@ def build(work):
             verify(work, target / "model.safetensors")
             target.rename(out)
     verify(work, out / "model.safetensors")
-    run(
-        sys.executable,
-        SCRIPTS / "generate_tp4_placement.py",
-        "--core",
-        out / "model.safetensors",
-        "--profile",
-        "v2-dma",
-        "--output",
-        placement.with_suffix(".tmp"),
-    )
+    placement.with_suffix(".tmp").write_text(json.dumps(expected_rules(out / "model.safetensors"), indent=2))
     placement.with_suffix(".tmp").replace(placement)
     print("Prepared", out)
+
+
+def expected_rules(core):
+    if FP4:
+        from fp4.profile import placement
+
+        return placement(core)
+    from generate_tp4_placement import generate_placement
+
+    return generate_placement(core, "v2-dma")
 
 
 def main(action):
     work = Path(os.environ["WORK_DIR"]).resolve()
     if action == "gpu":
-        return preflight(4)
+        return preflight(TP)
     if action in ("up", "build"):
         if not (work / "cores/optimized").exists():
-            preflight(4)
+            preflight(TP)
         build(work)
         if action == "build":
             return
@@ -80,11 +93,13 @@ def main(action):
     print("Using", core, flush=True)
     verify(work, core)
     placement = work / "bin/flare.placement.json"
-    from generate_tp4_placement import generate_placement
-
     rules = json.loads(placement.read_text())
-    require(rules == generate_placement(core, "v2-dma"), "Placement differs from this local core")
-    require({r.get("rank") for r in rules if "rank" in r} == set(range(4)), "Incomplete TP4 placement")
+    require(rules == expected_rules(core), "Placement differs from this local core")
+    require({r.get("rank") for r in rules if "rank" in r} == set(range(TP)), "Incomplete placement")
+    if FP4:
+        from fp4.profile import launch
+
+        return launch(work, core, action == "check")
     os.environ.update(
         FLARE_BIN=str(work / "bin/flare"),
         CONFIG=str(work / CONFIG),
@@ -99,4 +114,5 @@ def main(action):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    require(FP4 or len(sys.argv) == 2, "Invalid deployment options")
+    main(sys.argv[1])

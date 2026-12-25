@@ -1,0 +1,93 @@
+"""Placement and startup contract for the compact two-rank core."""
+
+import hashlib
+import json
+import os
+from tp4 import CONFIG, PROFILE, public_bytes, require
+
+
+def placement(core):
+    from generate_tp4_placement import generate_placement, load_proto_modules
+
+    # A raw signed export has the same arena, but lacks the reloading kernels.
+    c, _ = load_proto_modules()
+    raw = core.read_bytes()
+    n = int.from_bytes(raw[:8], "little")
+    header = json.loads(raw[8 : 8 + n])
+
+    def read(name):
+        i, j = header[name]["data_offsets"]
+        return raw[8 + n + i : 8 + n + j]
+
+    manifest = c.ProtectedCore.FromString(read("flare.manifest"))
+    locations = {x.payload_id for x in c.LocationSet.FromString(read("flare.locations")).locations}
+    deployment = c.DeploymentBody.FromString(manifest.deployments[0].body)
+    require(all(p.id in locations for p in deployment.payloads), "Missing deployment payload location")
+    for signed in manifest.ranks:
+        rank = c.RankBody.FromString(signed.body)
+        functions = {(f.module, f.symbol) for f in rank.functions}
+        require(
+            {("hy41-restore-draft", "restore_vectors"), ("three-rows", "transform")} <= functions,
+            "This core lacks the draft reload or BF16 transform. Run build first.",
+        )
+    rules = generate_placement(core, "v2-dma")
+    rows = [r for r in rules if "rank" in r]
+    require([r["rank"] for r in rows] == [0, 1], "Expected two rank-local weight arenas")
+    for r in rows:
+        require(
+            r["allocation"] == "device-37"
+            and r["size_mib"] == 44306
+            and r["host_ranges_mib"] == [[0, 354], [43410, 44298]],
+            "Unexpected draft layout. Do not use this placement with another core.",
+        )
+        r["host_ranges_mib"].insert(1, [42260, 42918])
+    return rules
+
+
+def launch(work, core, check):
+    binary = work / "bin/flare"
+    for name in (CONFIG, PROFILE):
+        require((work / name).is_file(), f"Missing {name}")
+    fingerprint = hashlib.sha256(public_bytes(work)).hexdigest()
+    if check:
+        os.execv(binary, [str(binary), "--version"])
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.execv(
+        binary,
+        [
+            str(binary),
+            "run",
+            str(core),
+            "--config",
+            str(work / CONFIG),
+            "--publisher-keys",
+            str(work / PROFILE),
+            "--trust-store",
+            str(work / "trust.toml"),
+            "--dangerously-accept-publisher",
+            "local-development",
+            "--dangerously-approve-key",
+            fingerprint,
+            "--gpus",
+            "0,1",
+            "--bypass-performance-check",
+            "--embedding-table-storage",
+            "ram",
+            "--kv-cache-limit",
+            "memory",
+            "--prefix-cache-memory",
+            "64G",
+            "--max-concurrency",
+            "4",
+            "--memory-limit=-1110M",
+            "--scheduler-policy",
+            "throughput",
+            "--mtp-draft-tokens",
+            "2",
+            "--no-mtp-adaptive-verification",
+            "--host",
+            os.getenv("FLARE_HOST", "127.0.0.1"),
+            "--port",
+            os.getenv("FLARE_PORT", "8075"),
+        ],
+    )

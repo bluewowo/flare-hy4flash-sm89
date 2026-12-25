@@ -243,10 +243,14 @@ impl Table {
     }
 }
 
-pub(crate) fn staging_bytes(index: &Index, max_tokens: usize) -> Result<u64> {
+pub(crate) const READY_BYTES_PER_RANK: u64 = (STAGING_FRAMES * size_of::<u32>()) as u64;
+
+pub(crate) fn staging_bytes(index: &Index, max_tokens: usize, ranks: usize) -> Result<u64> {
+    let flags = READY_BYTES_PER_RANK.checked_mul(ranks as u64)
+        .ok_or("embedding readiness exceeds the memory budget")?;
     index.tables.iter().try_fold(0u64, |total, table| {
         let payload = table.staging_payload_bytes(max_tokens)? as u64;
-        payload.checked_add(4).and_then(|bytes| bytes.checked_mul(STAGING_FRAMES as u64))
+        payload.checked_mul(STAGING_FRAMES as u64).and_then(|bytes| bytes.checked_add(flags))
             .and_then(|bytes| total.checked_add(bytes))
             .ok_or_else(|| "embedding staging exceeds the memory budget".into())
     })
@@ -268,14 +272,16 @@ pub(crate) fn prefetch_queue_bytes(index: &Index) -> Result<u64> {
 
 struct Staging {
     data: PinnedHost,
-    ready: PinnedHost,
+    // Share the payload, but keep stream waits local to each delivery rank.
+    // See https://github.com/daifeiya/hy4-flare-shutdown-segv
+    ready: Vec<PinnedHost>,
     error: Mutex<Option<Error>>,
 }
 
 struct WorkerFrame<'a> {
     data: usize,
     data_bytes: usize,
-    ready: &'a AtomicU32,
+    ready: Vec<&'a AtomicU32>,
     error: &'a Mutex<Option<Error>>,
 }
 
@@ -284,7 +290,10 @@ impl Staging {
         WorkerFrame {
             data: self.data.address(),
             data_bytes,
-            ready: unsafe { &*(self.ready.address() as *const AtomicU32) },
+            ready: self.ready.iter().map(|word| {
+                // SAFETY: each zeroed, aligned u32 allocation outlives the reader.
+                unsafe { &*(word.address() as *const AtomicU32) }
+            }).collect(),
             error: &self.error,
         }
     }
@@ -292,7 +301,9 @@ impl Staging {
 
 impl WorkerFrame<'_> {
     fn signal(&self, generation: u32) {
-        self.ready.store(generation, Ordering::Release);
+        for word in &self.ready {
+            word.store(generation, Ordering::Release);
+        }
     }
 }
 #[derive(Clone, Copy)]
@@ -647,7 +658,7 @@ impl Shared {
     pub fn new(
         index: Index,
         files: &[Arc<std::fs::File>],
-        ranks: usize,
+        rank_contexts: &[usize],
         max_tokens: usize,
         context: usize,
         device: i32,
@@ -696,7 +707,7 @@ impl Shared {
         Self::with_readers(
             index,
             readers,
-            ranks,
+            rank_contexts,
             max_tokens,
             context,
             device,
@@ -708,13 +719,14 @@ impl Shared {
     fn with_readers(
         index: Arc<Index>,
         readers: Vec<reader::Reader>,
-        ranks: usize,
+        rank_contexts: &[usize],
         max_tokens: usize,
         context: usize,
         device: i32,
         stats: Arc<Stats>,
         prefetch: bool,
     ) -> Result<Arc<Self>> {
+        let ranks = rank_contexts.len();
         if ranks == 0 || ranks > 16 || max_tokens == 0 || readers.len() != index.tables.len() {
             return Err("invalid embedding delivery geometry".into());
         }
@@ -726,7 +738,9 @@ impl Shared {
             for _ in 0..STAGING_FRAMES {
                 staging.push(Staging {
                     data: stream.mapped_host_buffer(staging_bytes)?,
-                    ready: stream.mapped_host_buffer(4)?,
+                    ready: rank_contexts.iter()
+                        .map(|&ctx| stream.mapped_host_buffer_on(ctx, size_of::<u32>()))
+                        .collect::<Result<Vec<_>>>()?,
                     error: Mutex::new(None),
                 });
             }
@@ -898,7 +912,12 @@ impl Transfers {
             let mut flags = [0; STAGING_FRAMES];
             let mut mapped_data = [0; STAGING_FRAMES];
             for (frame, staging) in binding.shared.layers[i].staging.iter().enumerate() {
-                flags[frame] = stream.mapped_address(&staging.ready)?;
+                let ready = staging.ready.get(binding.rank)
+                    .ok_or("missing Engram readiness word for delivery rank")?;
+                if ready.owner_context() != manifest.context {
+                    return Err("Engram readiness word belongs to a different CUDA context".into());
+                }
+                flags[frame] = stream.mapped_address(ready)?;
                 if map_data {
                     mapped_data[frame] = stream.mapped_address(&staging.data)?;
                 }
@@ -1120,8 +1139,9 @@ mod tests {
             prefetch: None,
         };
         let index = Index { tables: vec![table.clone(), table] };
-        assert_eq!(staging_bytes(&index, 128).unwrap(), 2 * 2 * (128 * 4 * (64 + 8) + 4));
-        assert!(staging_bytes(&index, usize::MAX).is_err());
+        assert_eq!(staging_bytes(&index, 128, 1).unwrap(), 2 * 2 * (128 * 4 * (64 + 8) + 4));
+        assert_eq!(staging_bytes(&index, 128, 4).unwrap(), 2 * 2 * (128 * 4 * (64 + 8) + 16));
+        assert!(staging_bytes(&index, usize::MAX, 1).is_err());
     }
 
     #[test]
@@ -1549,7 +1569,7 @@ mod tests {
         let teardown_frame = WorkerFrame {
             data: staged.as_mut_ptr() as usize,
             data_bytes: staged.len(),
-            ready: &teardown_ready,
+            ready: vec![&teardown_ready],
             error: &teardown_error,
         };
         let teardown_stop = AtomicBool::new(true);
@@ -1593,6 +1613,7 @@ mod tests {
         let frame1_ptr = frame1_bytes.as_mut_ptr() as usize;
         let frame1_len = frame1_bytes.len();
         let ready = [AtomicU32::new(0), AtomicU32::new(0)];
+        let peer = [AtomicU32::new(0), AtomicU32::new(0)];
         let errors: [Mutex<Option<Error>>; STAGING_FRAMES] =
             std::array::from_fn(|_| Mutex::new(None));
         let stop = AtomicBool::new(false);
@@ -1644,13 +1665,13 @@ mod tests {
                 WorkerFrame {
                     data: frame0_ptr,
                     data_bytes: frame0_len,
-                    ready: &ready[0],
+                    ready: vec![&ready[0], &peer[0]],
                     error: &errors[0],
                 },
                 WorkerFrame {
                     data: frame1_ptr,
                     data_bytes: frame1_len,
-                    ready: &ready[1],
+                    ready: vec![&ready[1], &peer[1]],
                     error: &errors[1],
                 },
             ];
@@ -1663,6 +1684,8 @@ mod tests {
         assert!(stop.load(Ordering::Acquire));
         assert_eq!(ready[0].load(Ordering::Acquire), 1);
         assert_eq!(ready[1].load(Ordering::Acquire), 2);
+        assert_eq!(peer[0].load(Ordering::Acquire), 1);
+        assert_eq!(peer[1].load(Ordering::Acquire), 2);
         assert_eq!(&frame0_bytes[..80], &bytes[3 * 80..4 * 80]);
         assert_eq!(&frame0_bytes[80..160], &bytes[17 * 80..18 * 80]);
         assert_eq!(frame1_bytes, vec![0u8; 2 * 90]);
@@ -1926,13 +1949,13 @@ mod tests {
                         WorkerFrame {
                             data: p0,
                             data_bytes: l0,
-                            ready: &ready_ref[0],
+                            ready: vec![&ready_ref[0]],
                             error: &err_ref[0],
                         },
                         WorkerFrame {
                             data: p1,
                             data_bytes: l1,
-                            ready: &ready_ref[1],
+                            ready: vec![&ready_ref[1]],
                             error: &err_ref[1],
                         },
                     ];

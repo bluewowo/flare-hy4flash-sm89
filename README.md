@@ -1,16 +1,30 @@
-# Hy4.1-Flash · 4 × RTX 4090 48 GB · Hyperflare
+# Hy4.1-Flash · 2 / 4 × RTX 4090 48 GB · Hyperflare
 
-用四张 48 GB 版 RTX 4090 部署腾讯 **Hy4.1-Flash**。一条命令下载官方 BF16 权重，在本机转换 FP8 路由专家，编译 SM89 内核，导出、签名并启动支持图片和工具调用的 Flare 服务。
+用两张或四张 48 GB 版 RTX 4090 部署 **Hy4.1-Flash**。双卡用 MXFP4 路由专家，四卡用 FP8。两种配方均可从腾讯官方 BF16 权重开始，一条命令完成下载、转换、SM89 编译、本地签名和启动。
 
-[从零部署](QUICKSTART.md) · [配方与验收](sm89-hy4-flash/docs/HY41_TP4.md) · [腾讯 BF16 权重](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash) · [本地签名与排障](QUICKSTART.md#本地签名与排障)
+[四卡部署](QUICKSTART.md) · [双卡部署](sm89-hy4-flash/docs/HY41_TP2.md) · [配方与验收](sm89-hy4-flash/docs/HY41_TP4.md) · [腾讯 BF16 权重](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash) · [本地签名与排障](QUICKSTART.md#本地签名与排障)
 
 | 模型与配方 | 硬件 | 权重来源 | 文本并发 | 部署入口 |
 | --- | --- | --- | ---: | --- |
 | **Hy4.1-Flash TP4 FP8** | 4 × 48 GB | 腾讯 Hy4.1 BF16 | 8 | [hy41.sh](sm89-hy4-flash/hy41.sh) · [快速指南](QUICKSTART.md) |
+| **Hy4.1-Flash TP2 MXFP4** | 2 × 48 GB | 腾讯 Hy4.1 BF16 | 4 | [hy41-tp2.sh](sm89-hy4-flash/hy41-tp2.sh) · [双卡指南](sm89-hy4-flash/docs/HY41_TP2.md) |
 | Hy4-Flash TP4 FP8 | 4 × 48 GB | 腾讯 Hy4 FP8 | 8 | [tp4.sh](sm89-hy4-flash/tp4.sh) · [四卡指南](QUICKSTART.hy4.md) |
 | Hy4-Flash TP2 MXFP4 | 2 × 48 GB | 腾讯 Hy4 FP8 | 4 | [tp2.sh](sm89-hy4-flash/tp2.sh) · [双卡指南](sm89-hy4-flash/docs/PART1_TP2_MXFP4.md) |
 
-每种配方使用独立工作目录。三种服务都沿用 API 模型名 `Hy4-Flash`，请按入口和核心路径识别版本。Hy4.1 在这里提供四卡配方。需要双卡部署时选择表中的 Hy4-Flash。
+四种配方的 API 模型名均为 `Hy4-Flash`，默认监听 `127.0.0.1:8075`。各自使用独立工作目录、签名密钥、核心和引擎。Hy4.1 两种配方可以共用一份官方 BF16 快照。多卡引擎为每个 rank 单独分配 Engram 就绪标记，修复多卡退出时的跨 CUDA 上下文等待问题。[已有核心升级方法](QUICKSTART.md#仅升级运行时)
+
+## Hy4.1 双卡快速启动
+
+先按[双卡指南](sm89-hy4-flash/docs/HY41_TP2.md)准备依赖、双向 P2P 和本地存储。使用 4096 预填充分块、DFly2.1 固定两枚草稿、四路并发。双卡参考机实测共享窗口 389,888 token。
+
+```bash
+git clone https://github.com/bluewowo/flare-hy4flash-sm89.git
+cd flare-hy4flash-sm89
+export CUDA_VISIBLE_DEVICES=0,1
+bash sm89-hy4-flash/hy41-tp2.sh up "$HOME/hy41-tp2"
+```
+
+已有源权重时，在命令末尾加上 BF16 目录路径。首次构建完成后，用 `bash sm89-hy4-flash/hy41-tp2.sh serve "$HOME/hy41-tp2"` 重启。验收用同一入口的 `check` 和 `bench`，四路应看到 `C=4 active_peak=4`。
 
 ## Hy4.1 四卡快速启动
 
@@ -31,7 +45,7 @@ bash sm89-hy4-flash/hy41.sh up "$HOME/hy41-tp4" /models/Hy4.1-flash
 
 首次运行包含约 410 GiB 下载、CPU 转换和四卡编译。请保留 `.git`，将工作目录放在仓库外。重启只需执行 `bash sm89-hy4-flash/hy41.sh serve "$HOME/hy41-tp4"`。首次构建和重启保持相同的显卡顺序。
 
-## 性能实测
+## Hy4.1 四卡性能实测
 
 以下为一台四卡 48 GB RTX 4090 主机的 Hy4.1 实测。采用 **8192 分块、DFly2.1 固定两枚草稿、八路文本并发、一路图像编码**。使用 FP8 E4M3 路由专家与 K128 FP32 尺度。主机内存承载 Engram 和前缀缓存，活跃 KV 留在显存中。
 
@@ -62,7 +76,7 @@ curl -fsS http://127.0.0.1:8075/v1/chat/completions \
   -d '{"model":"Hy4-Flash","messages":[{"role":"user","content":"只回复整数，47+36等于多少？"}],"chat_template_kwargs":{"reasoning_effort":"no_think"},"temperature":0,"max_tokens":48}'
 ```
 
-应返回 `83`。在仓库根目录运行以下验收命令，确认 `C=8 active_peak=8`、红蓝单图、工具参数和长文检索通过。在空闲服务上运行，避免干扰已有会话。
+应返回 `83`。四卡用户在仓库根目录运行以下验收命令，确认 `C=8 active_peak=8`、红蓝单图、工具参数和长文检索通过。在空闲服务上运行，避免干扰已有会话。
 
 ```bash
 bash sm89-hy4-flash/hy41.sh check "$HOME/hy41-tp4"

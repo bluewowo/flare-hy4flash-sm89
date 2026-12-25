@@ -154,7 +154,7 @@ fn disk_cached_and_resident_tables_feed_native_b12x_graphs() {
         let shared = Shared::new(
             tables,
             &sources,
-            1,
+            &[owner.execution_context() as usize],
             4,
             owner.context as usize,
             0,

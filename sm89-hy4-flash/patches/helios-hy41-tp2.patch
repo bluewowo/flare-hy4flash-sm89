@@ -1,0 +1,181 @@
+--- a/helios/src/scheduler/checkpoints.rs
++++ b/helios/src/scheduler/checkpoints.rs
+@@ -126,24 +126,28 @@
+     })
+ }
+ 
+-fn reusable_chunk_end(start: usize, previous: usize, anchor: usize, chunk: usize) -> Option<usize> {
+-    // Leave room for a changed question, even when the anchor is near a chunk edge.
+-    if chunk == 0 || anchor.saturating_sub(previous.max(start)) < 32768.max(chunk.saturating_mul(4)) {
++// Prefer a measured graph size near the suffix. The split still has to pass
++// the scheduler's budget, snapshot constraints and retention checks.
++fn reusable_chunk_end(start: usize, prompt: usize, chunk: usize, stride: usize) -> Option<usize> {
++    if chunk == 0 || stride == 0 || prompt.saturating_sub(start) < 32768.max(chunk.saturating_mul(4)) {
+         return None;
+     }
+-    let full_chunks = (anchor - start - (chunk / 8).max(1)) / chunk;
+-    Some(start + full_chunks * chunk)
++    let guard = (stride / 2).max(1);
++    let usable = (prompt - start).checked_sub(guard)?;
++    let cut = start + (usable / stride) * stride;
++    (cut > start && cut < prompt).then_some(cut)
+ }
+ 
+ #[cfg(test)]
+ #[test]
+ fn long_text_prefix_cut() {
+-    assert_eq!(reusable_chunk_end(0, 1, 131000, 8192), Some(122880));
+-    assert_eq!(reusable_chunk_end(0, 1, 131073, 8192), Some(122880));
+-    assert_eq!(reusable_chunk_end(0, 129000, 131073, 8192), None);
+-    assert_eq!(reusable_chunk_end(122880, 1, 131073, 8192), None);
+-    assert_eq!(reusable_chunk_end(0, 1, 8192, 0), None);
+-    assert_eq!(reusable_chunk_end(0, 1, 8192, 8192), None);
++    assert_eq!(reusable_chunk_end(0, 41700, 4096, 512), Some(40960));
++    assert_eq!(reusable_chunk_end(0, 41728, 4096, 512), Some(41472));
++    assert_eq!(reusable_chunk_end(13, 32781, 4096, 512), Some(32269));
++    assert_eq!(reusable_chunk_end(13, 32780, 4096, 512), None);
++    assert_eq!(reusable_chunk_end(19, 1, 4096, 512), None);
++    assert_eq!(reusable_chunk_end(0, 8192, 0, 512), None);
++    assert_eq!(reusable_chunk_end(0, 131073, 4096, 0), None);
+ }
+ 
+ impl LiveRequest {
+@@ -821,24 +825,22 @@
+         if start < request.prompt_tokens && request.prompt_tokens != anchor {
+             candidates.push((request.prompt_tokens, RetentionRole::Endpoint));
+         }
+-        // Retain one full prefill chunk boundary before a long text suffix.
+-        // Existing message cuts have priority. The same cost and snapshot
+-        // checks below apply to this optional capture.
++        // Price one optional suffix cut for long plain text, including templates
++        // where the last message boundary precedes the long material.
+         if !request.prompt_logprobs
+             && !request.message_boundaries.is_empty()
+             && request.image_slot.is_none()
+             && request.conditioned_windows.is_empty()
+             && request.prefill_spans.is_empty()
++            && let Some(chunk) = catalog.last().map(|entry| entry.capacity)
++            && let Some(stride) = catalog.iter().map(|entry| entry.capacity)
++                .find(|&n| n >= (chunk / 8).max(1))
++            && let Some(end) = reusable_chunk_end(start, request.prompt_tokens, chunk, stride)
++            && request.checkpoint_endpoint_eligible(end)
++            && !candidates.iter().any(|(pos, _)| pos.abs_diff(end) < stride / 2)
++            && anchor.abs_diff(end) >= stride / 2
+         {
+-            if let Some(chunk) = catalog.last().map(|entry| entry.capacity) {
+-                let previous = request.message_boundaries.iter().rev().copied()
+-                    .find(|&end| end < raw_anchor).unwrap_or(0);
+-                if let Some(end) = reusable_chunk_end(start, previous, raw_anchor, chunk) {
+-                    if request.checkpoint_endpoint_eligible(end) {
+-                        candidates.push((end, RetentionRole::Message));
+-                    }
+-                }
+-            }
++            candidates.push((end, RetentionRole::Message));
+         }
+         // The interval between accepted cuts is shared by every candidate inside it.
+         let mut between: Option<((usize, usize), Option<u64>)> = None;
+--- a/helios/src/scheduler/policy.rs
++++ b/helios/src/scheduler/policy.rs
+@@ -447,6 +447,25 @@
+         capacity: usize,
+         cut: Option<usize>,
+     ) -> usize {
++        // For short text prompts use only graphs that leave the speculative
++        // weights resident. Large prefill graphs share their temporary memory.
++        let capacity = if let Some(&small) = self.prefill_catalog.get(1)
++            && let Some(width) = self.speculative_fixed_width
++            && capacity > small
++            && request.initial_prefill_tokens() > small
++            && request.initial_prefill_tokens() <= small.saturating_mul(width)
++            && request.max_new_tokens >= 16
++            && request.execution_limit > request.prompt_tokens as u64 + width as u64
++            && Self::is_text_only_prefill_request(request)
++            && request.prefill_spans.is_empty()
++            && !request.deferred_prefill
++            && !request.prompt_logprobs
++            && self.terminal_prefill_catalog.is_empty()
++        {
++            small
++        } else {
++            capacity
++        };
+         let mut end = cut
+             .unwrap_or(request.prompt_tokens)
+             .min(start.saturating_add(capacity))
+@@ -2417,10 +2436,25 @@
+                 continue;
+             }
+             if kind.is_prefill() {
++                let first = output.len();
+                 for &capacity in self.prefill_catalog(kind) {
+                     self.add_prefill_candidate(
+                         output, kind, capacity, mask, values, age_price, discovery, &mut prefill_plans,
+                     );
++                }
++                // TP2: favor a fully populated large graph for an isolated plain-text lane.
++                // Never bypass cuts, suppress the last candidate, or starve paid decode work.
++                if kind == GraphKind::Prefill && age_price == 0.0 && mask.count_ones() == 1
++                    && self.speculative_fixed_width.is_some()
++                    && let Some(&largest) = self.prefill_catalog.last()
++                    && self.terminal_prefill_catalog.is_empty()
++                    && self.slots[mask.trailing_zeros() as usize].request.as_ref().is_some_and(|r|
++                        Self::is_text_only_prefill_request(r) && !r.deferred_prefill
++                        && r.prefill_spans.is_empty() && !r.prompt_logprobs)
++                    && let Some(idx) = output[first..].iter().position(|c| c.work == largest && c.capacity == largest)
++                {
++                    output.swap(first, first + idx);
++                    output.truncate(first + 1);
+                 }
+             } else if kind == GraphKind::Vision {
+                 for &capacity in &self.capabilities.vision.patch_capacities {
+@@ -2713,6 +2747,23 @@
+         let (values, age_price, log_scale) = self.lane_values(window);
+         let mut candidates = self.candidates.borrow_mut();
+         self.candidates(&mut candidates, &values, age_price);
++        // Prefer a legal full-mask launch over two smaller speculative batches.
++        if let Some(width) = self.speculative_fixed_width {
++            let offers = candidates.iter()
++                .filter(|c| c.kind == GraphKind::Speculative && c.capacity == width)
++                .fold(0u64, |mask, c| mask | c.mask);
++            let full = |c: &Candidate| c.kind == GraphKind::Speculative && c.capacity == width
++                && c.mask == offers && c.packed_token_capacity == c.batch * width;
++            // Keep cost-based selection if a shorter physical graph can serve request tails.
++            let has_shorter = candidates.iter().any(|c| c.kind == GraphKind::Speculative
++                && c.capacity == width && c.packed_token_capacity < c.batch * width);
++            if !has_shorter && offers.count_ones() > 1
++                && let Some(batch) = candidates.iter().filter(|c| full(c)).map(|c| c.batch).min()
++            {
++                candidates.retain(|c| c.kind != GraphKind::Speculative || c.capacity != width
++                    || (full(c) && c.batch == batch));
++            }
++        }
+         let ordinary_count = self.prune_padding(&mut candidates);
+         let compare = |a: &Candidate, b: &Candidate| self.compare_candidates(a, b);
+         let ordinary = *candidates[..ordinary_count].iter().max_by(|a, b| compare(a, b))?;
+--- a/helios/src/runtime_core/selection.rs
++++ b/helios/src/runtime_core/selection.rs
+@@ -360,7 +360,23 @@
+                 return Err(invalid("execution catalog must describe every captured graph exactly once"));
+             }
+             let max_batch = generation_batch(&execution.graphs, enabled, active);
++            // Bound scratch residency in this dedicated fixed-width runtime.
++            // Keep both short graphs, a quarter chunk and the largest chunk.
++            let mut sizes: Vec<_> = execution.graphs.iter()
++                .filter(|g| g.kind == "prefill" && g.batch_capacity == 1)
++                .map(|g| g.token_capacity).collect();
++            sizes.sort_unstable();
++            sizes.dedup();
++            let trim = multi_rank && enabled && !adaptive && sizes.len() > 4;
+             execution.graphs.retain(|graph| {
++                if trim && graph.kind == "prefill" && graph.batch_capacity == 1 {
++                    let max = sizes[sizes.len() - 1];
++                    if sizes.contains(&(max / 4)) && graph.token_capacity > sizes[1]
++                        && graph.token_capacity != max && graph.token_capacity != max / 4
++                    {
++                        return false;
++                    }
++                }
+                 within_batch_limit(graph, active, max_batch)
+                     && graph.speculation_enabled.is_none_or(|value| value == enabled)
+                     && (graph.kind != "decode" || !enabled)

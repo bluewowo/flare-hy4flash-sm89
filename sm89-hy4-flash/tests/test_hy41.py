@@ -67,3 +67,36 @@ def test_source_inventory_and_bad_sizes(tmp_path):
         with pytest.raises(ValueError, match="wrong size"):
             source.source(tmp_path, download=True)
         assert (tmp_path / files[0]).read_bytes() == b"bad"
+
+
+def test_tp2_rejects_wrong_recipe_and_unsupported_checks(tmp_path):
+    w = tmp_path / "private"
+    w.mkdir(mode=0o700)
+    marker = w / "tensor-parallel"
+    marker.write_text("hy41-tp4-k128-8192")
+    assert "Wrong recipe" in launch("hy41-tp2.sh", "setup", w).stderr
+    marker.write_text("hy41-tp2-mxfp4-4096")
+    assert "Wrong recipe" in launch("hy41.sh", "setup", w).stderr
+    for script in ("tp4.sh", "tp2.sh"):
+        assert "separate" in launch(script, "setup", w).stderr
+    for action in ("audit", "mixed", "long"):
+        assert launch("hy41-tp2.sh", action, w).returncode == 2
+    assert not (w / "venv").exists()
+
+
+def test_tp2_mxfp4_reconstruction(monkeypatch):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("safetensors")
+    monkeypatch.syspath_prepend(str(ROOT / "converters"))
+    monkeypatch.syspath_prepend(str(ROOT / "hy41"))
+    from fp4.experts import convert, signature
+
+    rng = torch.Generator().manual_seed(123)
+    gu = torch.randn((3, 3072, 1536), dtype=torch.bfloat16, generator=rng)
+    dn = torch.randn((3, 1536, 1536), dtype=torch.bfloat16, generator=rng)
+    tensors, scores = convert(1, gu, dn)
+    assert set(tensors) == set(signature(1, 3))
+    assert len(scores) == 9 and min(scores.values()) > 0.98
+    for name, t in tensors.items():
+        assert list(t.shape) == signature(1, 3)[name][1]
+        assert t.dtype == (torch.float8_e8m0fnu if name.endswith("_scale") else torch.uint8)

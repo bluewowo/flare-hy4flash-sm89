@@ -1,6 +1,6 @@
 # 从 BF16 权重部署 Hy4.1-Flash TP4
 
-[返回首页](README.md) · [实现和测试](sm89-hy4-flash/docs/HY41_TP4.md) · [Hy4 四卡](QUICKSTART.hy4.md) · [Hy4 双卡](sm89-hy4-flash/docs/PART1_TP2_MXFP4.md)
+[返回首页](README.md) · [Hy4.1 双卡 MXFP4](sm89-hy4-flash/docs/HY41_TP2.md) · [实现和测试](sm89-hy4-flash/docs/HY41_TP4.md) · [Hy4 四卡](QUICKSTART.hy4.md) · [Hy4 双卡](sm89-hy4-flash/docs/PART1_TP2_MXFP4.md)
 
 ## 准备主机
 
@@ -133,3 +133,27 @@ bash sm89-hy4-flash/hy41.sh serve "$HOME/hy41-tp4"
 ```
 
 默认只监听回环地址。需要局域网访问时可在受控网络上设置 `FLARE_HOST` 和 `FLARE_PORT`，例如将监听地址改成本机内网地址。若希望从同机运行测试，请保留回环地址可达。跨机器或不可信网络访问时应在服务前配置认证与访问控制。
+
+## 仅升级运行时
+
+多卡 Engram 的 CPU 工作线程填好一帧后，逐卡发布就绪序号。各 CUDA 流等待本卡上下文分配的标记，共用表数据，直到各卡都完成才重用该帧。此修复参考 [daifeiya 的退出崩溃分析](https://github.com/daifeiya/hy4-flare-shutdown-segv)。它针对退出期间的跨上下文等待。运行中发生的 Xid、硬件故障或其他段错误需要单独排查。
+
+用本仓库同一配方构建过核心且只需更新引擎时，先等请求结束，正常停止服务和自动重启进程。已有工作区会复用 `runtime` 和 `bin/flare`。仅执行 `git pull` 再 `serve` 会继续使用原二进制。在仓库根目录执行以下命令，保留工作区中的密钥、核心、配置和 `bin/flare.placement.json`。
+
+```bash
+set -eu
+git pull --ff-only
+W="$HOME/hy41-tp4"
+ENTRY=sm89-hy4-flash/hy41.sh
+# 双卡改用 W="$HOME/hy41-tp2" 和 ENTRY=sm89-hy4-flash/hy41-tp2.sh
+bash "$ENTRY" check "$W"
+backup=$(mktemp -d "$W/engine-backup.XXXXXXXX")
+echo "$backup"
+mv "$W/runtime" "$backup/runtime"
+mv "$W/bin/flare" "$backup/flare"
+bash "$ENTRY" setup "$W"
+bash "$ENTRY" check "$W"
+bash "$ENTRY" serve "$W"
+```
+
+第二个终端执行对应的 `bench`。发完请求后正常退出，确认进程正常结束、显存释放，再启动一次。不要用强制杀进程代替退出测试。回退时先停服，把新生成的 `runtime` 和 `bin/flare` 移到独立目录，将备份中的两项移回原路径，然后重新执行 `check`。如果配方、张量并行度或源权重改变，请使用全新工作区。
