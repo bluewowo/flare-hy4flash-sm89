@@ -1,26 +1,53 @@
 # Hy4.1-Flash 双卡 MXFP4 部署
 
-[首页](../../README.md) · [四卡 FP8](../../QUICKSTART.md) · [Hy4 双卡](PART1_TP2_MXFP4.md) · [本地签名与排障](../../QUICKSTART.md#本地签名与排障)
+**腾讯 Hy4.1 BF16 → 双卡 TP2 MXFP4**。在仓库根目录使用双卡脚本 [`sm89-hy4-flash/hy41-tp2.sh`](../hy41-tp2.sh)，示例工作目录为 `$HOME/hy41-tp2`。
 
-两张 RTX 4090 48 GB，四路文本并发，一路视觉编码。预填充上限每块 4096 token，DFly2.1 每轮提议两枚草稿，由主模型验证。默认模型名 `Hy4-Flash`，接口地址 `http://127.0.0.1:8075/v1`。这里部署腾讯基础权重，不含外加方向向量、显卡资源切换程序或其他服务配置。
+[准备双卡主机](#准备双卡主机) · [首次部署](#首次部署) · [本地签名](#双卡本地签名) · [验收](#验收与故障定位) · [重启](#重启双卡服务) · [升级](#仅升级双卡引擎)
+
+两张 RTX 4090 48 GB，四路文本并发，一路视觉编码。预填充上限每块 4096 token，DFly2.1 每轮提议两枚草稿，由主模型验证。为兼容已有客户端，Hy4.1 对外仍用模型名 `Hy4-Flash`，接口地址 `http://127.0.0.1:8075/v1`。这里部署腾讯基础权重，不含外加方向向量、显卡资源切换程序或其他服务配置。
 
 ## 主机和权重
 
-在 Linux x86-64 上按[主机准备](../../QUICKSTART.md#准备主机)安装 CUDA Toolkit、Rust、Python 3.12 和构建工具。双卡只检查两张卡和两个方向的 CUDA P2P。每卡总显存至少 47 GiB、导出时空闲至少 46 GiB。24 GB 版不适用。先检查 `nvidia-smi topo -m`，再用下面的 `gpu` 命令实测可访问性。脚本不会安装驱动或停止其他进程。
+使用 Linux x86-64 和两张 SM89 RTX 4090 48 GB。两张卡之间的 CUDA P2P 必须双向可用。每卡总显存至少 47 GiB、导出时空闲至少 46 GiB。24 GB 版不适用。先检查 `nvidia-smi topo -m`，再用下面的 `gpu` 命令实测可访问性。脚本不会安装驱动或停止其他进程。
 
 - [官方 BF16 快照](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash) 固定为 `8e12b6e426a4f7218dedde0b1669415dffda4445`，含 132 个权重分片，下载总量约 410.29 GiB。按文件字节数和索引检查，不能检出同长度的数据损坏。
 - MXFP4 检查点约 150 GiB，另需导出核心、编译缓存和临时文件。建议全本地预留 1 TiB，源权重另放时本地预留 500 GiB。工作目录要支持硬链接，保留原始核心和优化核心，勿单独改写共享文件。
 - 主机内存建议至少 256 GiB，最低容量未验证。Engram 表约 61 GiB，前缀缓存预算 64G，另有图像、词嵌入、草稿和构建开销。活跃 KV 在显存，64G 前缀缓存用于复用已有输入。
 - 仅共享不可变的 Hy4.1 BF16 源目录。不要使用 Hy4 FP8、Hy4.1 INT4、GGUF、TP4 K128 检查点或其他人的签名文件。
 
+## 准备双卡主机
+
+以下命令适用于 Ubuntu 24.04。先安装 NVIDIA 驱动、完整 CUDA Toolkit 和 rustup。将 `CUDA_HOME` 改为本机的 Toolkit 目录。安装依赖时需要访问 GitHub、PyPI、PyTorch 和 Rust 依赖源，自动下载模型还需访问 ModelScope。
+
+```bash
+sudo apt-get update
+sudo apt-get install -y git build-essential cmake ninja-build nasm pkg-config curl ca-certificates \
+  libssl-dev liburing-dev libzstd-dev protobuf-compiler python3.12-dev python3.12-venv
+rustup toolchain install 1.94.1
+export RUSTUP_TOOLCHAIN=1.94.1
+export CUDA_HOME=/usr/local/cuda
+export PATH="$CUDA_HOME/bin:$PATH"
+nvcc --version
+rustc --version
+python3.12 --version
+protoc --version
+ulimit -Hn
+ulimit -l
+nvidia-smi --query-gpu=index,name,pci.device_id,memory.total,memory.free --format=csv
+nvidia-smi topo -m
+free -h
+df -h "$HOME"
+```
+
+确认文件描述符硬上限至少为 65536。若锁页失败，核对运行账号的 memlock 限制。拓扑图只显示连接关系，下面的 `gpu` 子命令会检查可见 GPU 数量、SM89、显存余量以及逻辑卡 0 和 1 之间的双向访问。
+
 ## 首次部署
 
-用同一普通用户执行，保留 Git 元数据。工作区、仓库和权重目录互不嵌套，工作区路径不要包含空格和冒号。物理卡可自行选择，保持相同可见顺序，脚本内部使用逻辑卡 0、1。
+用同一普通用户执行，保留 Git 元数据。工作区、仓库和权重目录互不嵌套，工作区路径不要包含空格和冒号。物理卡可自行选择，保持相同可见顺序，脚本内部使用逻辑卡 0、1。示例选择物理卡 0、1。请沿用准备主机时的终端和 CUDA 路径。已克隆仓库时，进入仓库根目录，从第一条 `export` 命令开始。
 
 ```bash
 git clone https://github.com/bluewowo/flare-hy4flash-sm89.git
 cd flare-hy4flash-sm89
-export CUDA_HOME=/usr/local/cuda
 export RUSTUP_TOOLCHAIN=1.94.1
 export CUDA_VISIBLE_DEVICES=0,1
 W="$HOME/hy41-tp2"
@@ -30,7 +57,9 @@ bash "$ENTRY" up "$W"
 
 默认源目录是 `$W.bf16`。已有完整快照时将最后一行改为 `bash "$ENTRY" up "$W" /models/Hy4.1-flash`。传入显式路径时只读该目录。无需提前导出 TP4，也无需安装其他推理框架。
 
-按步骤检查时，以下命令可替代 `up`。已有模型可跳过 `download`，将 `SRC` 改为已有目录。
+### 分步部署
+
+如需在下载权重前检查显卡，先执行上面的命令到 `ENTRY=...` 为止，然后用下面的步骤替代 `up`。`up` 已经启动服务时直接进入[验收](#验收与故障定位)。已有模型可跳过 `download`，将 `SRC` 改为已有目录。
 
 ```bash
 SRC="$W.bf16"
@@ -45,7 +74,15 @@ bash "$ENTRY" check "$W"
 bash "$ENTRY" serve "$W"
 ```
 
-`setup` 创建私有工作区，下载固定版本依赖，编译引擎和导出器，在本机生成开发签名密钥及配套公钥。私钥不用上传或向任何人索取。备份密钥对及信任状态。缺少原私钥时无法用同一身份重签，请恢复原密钥对或重新导出。已完成导出的工作区用 `serve` 重启。仅更新引擎见[运行时升级](../../QUICKSTART.md#仅升级运行时)。
+双卡入口自动传入 `--tp2`，直接运行 `hy41.sh` 会选用四卡配方。首次初始化后，运行 `cat "$W/tensor-parallel"` 应看到 `hy41-tp2-mxfp4-4096`。共享构建脚本的文件名可能含有 `tp4`。由 `--tp2` 选择两张卡、MXFP4 检查点目录 `$W/mxfp4/checkpoint` 和双卡导出参数。
+
+## 双卡本地签名
+
+`setup` 在当前用户拥有的独立工作目录（权限 0700）中创建本机 Ed25519 开发密钥对。导出器签署核心、部署和两个 rank。优化后使用同一密钥重新签名。启动时根据配套公钥计算发布者指纹，并校验核心和两张卡的放置表。
+
+- 离线备份 `development-signing-key.pem`（权限 0600）、`development-publisher.json` 和本机信任状态 `trust.toml`。私钥留在本机，部署者无需索取作者的密钥。
+- `setup`、`build`、`up` 需要配对的密钥。已有签名核心的 `check`、`serve` 使用公钥验签。缺少原配对时先恢复备份，或另用空目录从源权重重新构建。
+- `--bypass-performance-check` 用于 SM89 性能资格检查。核心、部署和 rank 的签名仍须通过验证。
 
 ## 转换与执行路径
 
@@ -79,4 +116,39 @@ bash sm89-hy4-flash/hy41-tp2.sh bench "$HOME/hy41-tp2"
 - `Wrong recipe` 表示工作区属于其他配方。请换空目录，保留原目录。
 - 缺失分片或文件大小不符时，检查源路径和修订。已有错误文件不会被自动覆盖。
 - `check` 只做离线检查。布局或签名不匹配时不要改摘要或跳过检查，先核对引擎和核心所属工作区。
-- 工具调用提示按请求选择，参见[工具格式提示](HY41_TP4.md#工具格式提示)。它不会修改模型权重。
+- 工具调用可在客户端按请求使用 [Hy4.1 工具格式提示](../hy41/tool_hint.py)。它不会修改模型权重。
+
+## 重启双卡服务
+
+等 `/metrics` 中的 `flare_active_requests` 和 `flare_pending_requests` 都为 0，在原终端按 Ctrl+C，确认进程退出。在仓库根目录用相同卡序和工作目录执行以下命令。正常重启会复用 `cores/optimized/model.safetensors` 及 `bin/flare.placement.json`。
+
+```bash
+export CUDA_VISIBLE_DEVICES=0,1
+bash sm89-hy4-flash/hy41-tp2.sh check "$HOME/hy41-tp2"
+bash sm89-hy4-flash/hy41-tp2.sh serve "$HOME/hy41-tp2"
+```
+
+## 仅升级双卡引擎
+
+适用于已有 Hy4.1 TP2 MXFP4 核心、保持配方不变且需要重编运行时的部署。先正常停止服务和自动重启程序。只更新 Git 仓库会继续复用工作目录里的二进制。确认原密钥对可用后，在仓库根目录执行以下命令，保留核心、配置、密钥和放置表。
+
+```bash
+set -eu
+git pull --ff-only
+export CUDA_VISIBLE_DEVICES=0,1
+export RUSTUP_TOOLCHAIN=1.94.1
+W="$HOME/hy41-tp2"
+ENTRY=sm89-hy4-flash/hy41-tp2.sh
+bash "$ENTRY" check "$W"
+backup=$(mktemp -d "$W/engine-backup.XXXXXXXX")
+echo "$backup"
+mv "$W/runtime" "$backup/runtime"
+mv "$W/bin/flare" "$backup/flare"
+bash "$ENTRY" setup "$W"
+bash "$ENTRY" check "$W"
+bash "$ENTRY" serve "$W"
+```
+
+在第二个终端执行[双卡验收](#验收与故障定位)，再正常停止并重启一次。需要回退时，停服后将新生成的运行时和二进制移到独立目录，将备份的 `runtime`、`flare` 分别放回 `$W/runtime`、`$W/bin/flare`，重新执行 `check`。
+
+[返回配方选择](../../README.md#选择部署指南)

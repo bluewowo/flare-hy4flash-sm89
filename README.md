@@ -2,20 +2,23 @@
 
 用两张或四张 48 GB 版 RTX 4090 部署 **Hy4.1-Flash**。双卡用 MXFP4 路由专家，四卡用 FP8。两种配方均可从腾讯官方 BF16 权重开始，一条命令完成下载、转换、SM89 编译、本地签名和启动。
 
-[四卡部署](QUICKSTART.md) · [双卡部署](sm89-hy4-flash/docs/HY41_TP2.md) · [配方与验收](sm89-hy4-flash/docs/HY41_TP4.md) · [腾讯 BF16 权重](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash) · [本地签名与排障](QUICKSTART.md#本地签名与排障)
+## 选择部署指南
 
-| 模型与配方 | 硬件 | 权重来源 | 文本并发 | 部署入口 |
-| --- | --- | --- | ---: | --- |
-| **Hy4.1-Flash TP4 FP8** | 4 × 48 GB | 腾讯 Hy4.1 BF16 | 8 | [hy41.sh](sm89-hy4-flash/hy41.sh) · [快速指南](QUICKSTART.md) |
-| **Hy4.1-Flash TP2 MXFP4** | 2 × 48 GB | 腾讯 Hy4.1 BF16 | 4 | [hy41-tp2.sh](sm89-hy4-flash/hy41-tp2.sh) · [双卡指南](sm89-hy4-flash/docs/HY41_TP2.md) |
-| Hy4-Flash TP4 FP8 | 4 × 48 GB | 腾讯 Hy4 FP8 | 8 | [tp4.sh](sm89-hy4-flash/tp4.sh) · [四卡指南](QUICKSTART.hy4.md) |
-| Hy4-Flash TP2 MXFP4 | 2 × 48 GB | 腾讯 Hy4 FP8 | 4 | [tp2.sh](sm89-hy4-flash/tp2.sh) · [双卡指南](sm89-hy4-flash/docs/PART1_TP2_MXFP4.md) |
+**Hy4.1-Flash** · [腾讯 Hy4.1 BF16 权重](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash)
 
-四种配方的 API 模型名均为 `Hy4-Flash`，默认监听 `127.0.0.1:8075`。各自使用独立工作目录、签名密钥、核心和引擎。Hy4.1 两种配方可以共用一份官方 BF16 快照。多卡引擎为每个 rank 单独分配 Engram 就绪标记，修复多卡退出时的跨 CUDA 上下文等待问题。[已有核心升级方法](QUICKSTART.md#仅升级运行时)
+- **[Hy4.1 双卡指南 · TP2 MXFP4](sm89-hy4-flash/docs/HY41_TP2.md)** — 2 × 48 GB，4 路文本并发。
+- **[Hy4.1 四卡指南 · TP4 FP8](QUICKSTART.md)** — 4 × 48 GB，8 路文本并发。
+
+**Hy4-Flash** · [腾讯 Hy4 FP8 权重](https://huggingface.co/tencent/Hy4-flash-FP8)
+
+- [Hy4 双卡指南 · TP2 MXFP4](sm89-hy4-flash/docs/PART1_TP2_MXFP4.md) — 2 × 48 GB，4 路文本并发。
+- [Hy4 四卡指南 · TP4 FP8](QUICKSTART.hy4.md) — 4 × 48 GB，8 路文本并发。
+
+四种配方的 API 模型名均为 `Hy4-Flash`，默认监听 `127.0.0.1:8075`。各自使用独立工作目录、签名密钥、核心和引擎。Hy4.1 两种配方可以共用一份官方 BF16 快照。多卡引擎为每个 rank 单独分配 Engram 就绪标记，修复多卡退出时的跨 CUDA 上下文等待问题。已有 Hy4.1 核心时，按卡数选择[双卡引擎升级](sm89-hy4-flash/docs/HY41_TP2.md#仅升级双卡引擎)或[四卡引擎升级](QUICKSTART.md#仅升级运行时)。
 
 ## Hy4.1 双卡快速启动
 
-先按[双卡指南](sm89-hy4-flash/docs/HY41_TP2.md)准备依赖、双向 P2P 和本地存储。使用 4096 预填充分块、DFly2.1 固定两枚草稿、四路并发。双卡参考机实测共享窗口 389,888 token。
+先按[Hy4.1 双卡指南](sm89-hy4-flash/docs/HY41_TP2.md)准备依赖、双向 P2P 和本地存储。使用 4096 预填充分块、DFly2.1 固定两枚草稿、四路并发。双卡参考机实测共享窗口 389,888 token。
 
 ```bash
 git clone https://github.com/bluewowo/flare-hy4flash-sm89.git
@@ -28,7 +31,7 @@ bash sm89-hy4-flash/hy41-tp2.sh up "$HOME/hy41-tp2"
 
 ## Hy4.1 四卡快速启动
 
-需要 Linux x86-64、完整 CUDA Toolkit、Python 3.12、Rust、四卡双向 CUDA P2P 和支持硬链接的本地 SSD。**普通 24 GB 显卡不适用。** 全部放在本机时建议预留 1.2 TiB 存储和至少 256 GiB 主机内存。先完成[主机准备](QUICKSTART.md#准备主机)。
+需要 Linux x86-64、完整 CUDA Toolkit、Python 3.12、Rust、四卡双向 CUDA P2P 和支持硬链接的本地 SSD。**普通 24 GB 显卡不适用。** 全部放在本机时建议预留 1.2 TiB 存储和至少 256 GiB 主机内存。先完成[四卡主机准备](QUICKSTART.md#准备主机)。[四卡配方与验收](sm89-hy4-flash/docs/HY41_TP4.md)列出了各阶段的检查项。
 
 ```bash
 git clone https://github.com/bluewowo/flare-hy4flash-sm89.git

@@ -136,6 +136,8 @@ bash sm89-hy4-flash/hy41.sh serve "$HOME/hy41-tp4"
 
 ## 仅升级运行时
 
+以下命令用于 Hy4.1 四卡 FP8。双卡 MXFP4 请使用[双卡引擎升级步骤](sm89-hy4-flash/docs/HY41_TP2.md#仅升级双卡引擎)。
+
 多卡 Engram 的 CPU 工作线程填好一帧后，逐卡发布就绪序号。各 CUDA 流等待本卡上下文分配的标记，共用表数据，直到各卡都完成才重用该帧。此修复参考 [daifeiya 的退出崩溃分析](https://github.com/daifeiya/hy4-flare-shutdown-segv)。它针对退出期间的跨上下文等待。运行中发生的 Xid、硬件故障或其他段错误需要单独排查。
 
 用本仓库同一配方构建过核心且只需更新引擎时，先等请求结束，正常停止服务和自动重启进程。已有工作区会复用 `runtime` 和 `bin/flare`。仅执行 `git pull` 再 `serve` 会继续使用原二进制。在仓库根目录执行以下命令，保留工作区中的密钥、核心、配置和 `bin/flare.placement.json`。
@@ -145,7 +147,6 @@ set -eu
 git pull --ff-only
 W="$HOME/hy41-tp4"
 ENTRY=sm89-hy4-flash/hy41.sh
-# 双卡改用 W="$HOME/hy41-tp2" 和 ENTRY=sm89-hy4-flash/hy41-tp2.sh
 bash "$ENTRY" check "$W"
 backup=$(mktemp -d "$W/engine-backup.XXXXXXXX")
 echo "$backup"
