@@ -6,7 +6,7 @@ import os
 from tp4 import CONFIG, PROFILE, public_bytes, require
 
 
-def placement(core):
+def placement(core, *, short8=False):
     from generate_tp4_placement import generate_placement, load_proto_modules
 
     # A raw signed export has the same arena, but lacks the reloading kernels.
@@ -25,6 +25,7 @@ def placement(core):
     require(all(p.id in locations for p in deployment.payloads), "Missing deployment payload location")
     for signed in manifest.ranks:
         rank = c.RankBody.FromString(signed.body)
+        require(rank.execution.max_active == (8 if short8 else 4), "Wrong TP2 capacity")
         functions = {(f.module, f.symbol) for f in rank.functions}
         require(
             {("hy41-restore-draft", "restore_vectors"), ("three-rows", "transform")} <= functions,
@@ -35,16 +36,16 @@ def placement(core):
     require([r["rank"] for r in rows] == [0, 1], "Expected two rank-local weight arenas")
     for r in rows:
         require(
-            r["allocation"] == "device-37"
-            and r["size_mib"] == 44306
+            r["allocation"] == ("device-39" if short8 else "device-37")
+            and r["size_mib"] == (44308 if short8 else 44306)
             and r["host_ranges_mib"] == [[0, 354], [43410, 44298]],
             "Unexpected draft layout. Do not use this placement with another core.",
         )
-        r["host_ranges_mib"].insert(1, [42260, 42918])
+        r["host_ranges_mib"].insert(1, [42260, 42588 if short8 else 42918])
     return rules
 
 
-def launch(work, core, check):
+def launch(work, core, check, *, short8=False):
     binary = work / "bin/flare"
     for name in (CONFIG, PROFILE):
         require((work / name).is_file(), f"Missing {name}")
@@ -78,7 +79,7 @@ def launch(work, core, check):
             "--prefix-cache-memory",
             "64G",
             "--max-concurrency",
-            "4",
+            "8" if short8 else "4",
             "--memory-limit=-1110M",
             "--scheduler-policy",
             "throughput",

@@ -77,11 +77,11 @@ def compile_compactbf_cubin(rank_id: int, rows: list[tuple[str, int, int]], work
     return cubin_path.read_bytes()
 
 
-def validate_tiles(orig_dir, rank, loc_map, rows):
+def validate_tiles(orig_dir, rank, loc_map, rows, arena):
     """Each warp can store up to 31 exception words in a 4 KiB tile."""
     import numpy as np
 
-    slices = {x.destination_offset: x.source.slice for x in rank.initializers if x.allocation == "device-37"}
+    slices = {x.destination_offset: x.source.slice for x in rank.initializers if x.allocation == arena}
     for name, offset, nbytes in rows:
         src = slices[offset]
         if src.nbytes != nbytes:
@@ -106,6 +106,7 @@ def optimize_core(
     dsa_cubin_path: Path | None = None,
     cuda_device: int = 0,
     proto_dir: Path | None = None,
+    short8: bool = False,
 ) -> Path:
     from ignition.signing import load_key  # noqa: WPS433
 
@@ -252,7 +253,7 @@ def optimize_core(
         emb_v = next((v for v in cat.views if v.name == "weights.embedding"), None)
         if emb_v is not None:
             w_arena = rank.allocations[emb_v.allocation]
-            # Pick largest fixed Device scratch pool (e.g. device-21, ~1.1-1.3 GiB)
+            # Select the largest fixed scratch arena outside the weights.
             s_cands = [
                 a
                 for a in rank.allocations
@@ -264,6 +265,12 @@ def optimize_core(
             ]
             if s_cands:
                 s_arena = max(s_cands, key=lambda a: a.nbytes)
+                if short8:
+                    # Extend into the reserved address gap. Vision DMA uses the added 66 MiB.
+                    assert s_arena.name == "device-20" and s_arena.nbytes == 500 * U
+                    following = [a.address for a in rank.allocations if a.address > s_arena.address]
+                    assert following and min(following) >= s_arena.address + 566 * U
+                    s_arena.nbytes = 566 * U
                 vis_spans = []
                 for j in range(27):
                     layer = sorted(
@@ -313,7 +320,7 @@ def optimize_core(
                             ]
                             - s_arena.address
                         )
-                        assert not len(hits) or max(hits) < pos_buf - 30 * U
+                        assert not len(hits) or max(hits) < (pos_buf if short8 else pos_buf - 30 * U)
                         seen = [[] for _ in vis_spans]
                         for idx_n, n_v in enumerate(ns_v):
                             if not n_v.HasField("kernel"):
@@ -468,7 +475,7 @@ def optimize_core(
                     if "Sm89DecodeFc1Kernel" not in s:
                         continue
                     j = i - 8
-                    assert pool.name == "device-21"
+                    assert pool.name == ("device-20" if short8 else "device-21")
                     assert "Pointwise" in syms[j + 1] and "fused_add" in syms[i + 3]
                     assert (
                         ptr(j) == ptr(j + 3) == ptr(j + 5)
@@ -521,7 +528,8 @@ def optimize_core(
                     dec_counts[2] += 1
 
                 for i, s in enumerate(syms):
-                    if "bf16_gemv" not in s or i == 0:
+                    # Gate overlap is qualified only for the four-slot scratch layout.
+                    if short8 or "bf16_gemv" not in s or i == 0:
                         continue
                     out_p = ptr(i, 3)
                     consumer = None
@@ -585,9 +593,9 @@ def optimize_core(
 
         from overlay41 import overlay
 
-        overlay(rank, cat, rt, changes, read_res, encoded, sr.rank, reload_cubin)
+        overlay(rank, cat, rt, changes, read_res, encoded, sr.rank, reload_cubin, short8=short8)
         vs = cat.views
-        w_arena = next(a for a in rank.allocations if a.name == "device-37")
+        w_arena = next(a for a in rank.allocations if a.name == ("device-39" if short8 else "device-37"))
         lo_d = next(
             v.offset for v in vs if v.name == "weights.draft.layers[0].attention['qkv_a'].weight.values"
         )
@@ -616,7 +624,7 @@ def optimize_core(
                 ), f"{vname} offset {v.offset/U:.2f} out of range"
                 bf_rows.append((vname, v.offset, v.nbytes))
         assert len(bf_rows) == 126
-        validate_tiles(orig_dir, rank, loc_map, bf_rows)
+        validate_tiles(orig_dir, rank, loc_map, bf_rows, w_arena.name)
         expected_addrs = {w_arena.address + st for _, st, _ in bf_rows}
         live_cubin = compile_compactbf_cubin(sr.rank, bf_rows, work_dir)
 
@@ -712,6 +720,8 @@ def optimize_core(
             g.edge_count = len(es)
             changes[g.resource] = b"".join(encoded(n) for n in ns + es)
             xform_cnt += 1
+        if short8:
+            assert xform_cnt == 21 and dsa_total == 1152
         print(
             f"  [5/5] BF16 lossless decode compression patched: 126/126 GEMVs ({shape_counts}), transform injected in {xform_cnt} graphs"
         )
@@ -814,10 +824,12 @@ def main():
     parser.add_argument(
         "--proto-dir", type=Path, default=None, help="Directory containing core.proto & runtime_core.proto"
     )
+    parser.add_argument("--short8", action="store_true", help="Use the 8-slot, 2048-token prefill layout")
     args = parser.parse_args()
 
     optimize_core(
         orig_core_path=args.core,
+        short8=args.short8,
         dest_dir=args.out,
         signing_key_path=args.signing_key,
         flashinfer_root=args.flashinfer,

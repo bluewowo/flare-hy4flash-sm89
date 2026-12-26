@@ -10,7 +10,8 @@ devices=0,1,2,3
 fmt=k128
 options=()
 bench_chunk=8192
-if [[ ${1:-} == --tp2 ]]; then
+if [[ ${1:-} == --tp2 || ${1:-} == --tp2-short ]]; then
+    variant=$1
     shift
     tp=2
     recipe=hy41-tp2-mxfp4-4096
@@ -18,9 +19,13 @@ if [[ ${1:-} == --tp2 ]]; then
     fmt=mxfp4
     options=(--fp4)
     bench_chunk=4096
+    if [[ $variant == --tp2-short ]]; then
+        recipe=hy41-tp2-mxfp4-short8
+        bench_chunk=2048
+    fi
     case "${1:-}" in
         up|build|setup|download|source|prepare|offline|gpu|check|serve|bench) ;;
-        *) echo "Usage: bash sm89-hy4-flash/hy41-tp2.sh {up|build|setup|download|source|prepare|offline|gpu|check|serve|bench} WORK_DIR [BF16_DIR]" >&2; exit 2 ;;
+        *) echo "Usage: bash sm89-hy4-flash/hy41-tp2[-short].sh {up|build|setup|download|source|prepare|offline|gpu|check|serve|bench} WORK_DIR [BF16_DIR]" >&2; exit 2 ;;
     esac
 fi
 action=${1:-help}

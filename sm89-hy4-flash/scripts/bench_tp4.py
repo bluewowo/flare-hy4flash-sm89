@@ -144,13 +144,14 @@ def main():
     if len(models) != 1 or models[0]["id"] != "Hy4-Flash":
         raise RuntimeError("Expected the dedicated Hy4-Flash endpoint")
     settings = models[0]["flare"]
-    if settings["max_concurrency"] != tp * 2 or settings["prefill_chunk_size"] != chunk:
+    slots = 8 if (tp, chunk) == (2, 2048) else tp * 2
+    if settings["max_concurrency"] != slots or settings["prefill_chunk_size"] != chunk:
         raise RuntimeError(f"Wrong service for TP{tp}. Check FLARE_PORT and the selected core")
     print("Hy4-Flash", settings["max_concurrency"], "slots, shared KV", models[0]["max_model_len"])
     if "1290" not in chat("计算 29*31 + 17*23，最后只写整数。", 2048, "high")[-1].replace(",", ""):
         raise RuntimeError("Arithmetic check failed")
     print("High arithmetic passed", flush=True)
-    for size in (1, tp, 2 * tp):
+    for size in sorted({1, tp, 2 * tp, slots}):
         batch(size)
     for color, label in (("red", "红"), ("blue", "蓝")):
         buf = io.BytesIO()

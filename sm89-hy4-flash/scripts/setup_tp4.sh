@@ -75,6 +75,9 @@ if [[ ! -d runtime ]]; then
     (cd "$tree" && git apply "$pack/patches/helios-tp4-reuse-and-rank-placement.patch")
     if [[ ${1:-} == hy41-tp2-mxfp4-4096 ]]; then
         (cd "$tree" && git apply "$pack/patches/helios-hy41-tp2.patch")
+    elif [[ ${1:-} == hy41-tp2-mxfp4-short8 ]]; then
+        # The eight-slot profile keeps all six prefill capacities resident.
+        (cd "$tree" && git apply --exclude=helios/src/runtime_core/selection.rs "$pack/patches/helios-hy41-tp2.patch")
     fi
     mv "$tree" runtime
 fi

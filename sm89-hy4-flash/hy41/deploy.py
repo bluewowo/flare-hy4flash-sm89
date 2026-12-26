@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
-from tp4 import CONFIG, KEY, PROFILE, SCRIPTS, preflight, require, run
+from tp4 import CONFIG, KEY, PROFILE, SCRIPTS, preflight, require, run, short_profile
 from tp4 import verify as verify_tp4
 from verify_input import check_ready
 
@@ -14,11 +14,12 @@ HERE = Path(__file__).resolve().parent
 
 FP4 = sys.argv[2:] == ["--fp4"]
 TP = 2 if FP4 else 4
+SHORT8 = FP4 and short_profile(Path(os.environ["WORK_DIR"]))
 
 
 def verify(work, path):
     if FP4:
-        return verify_tp4(work, path, tp=2, fixed_tp2=True)
+        return verify_tp4(work, path, tp=2, fixed_tp2=True, short8=SHORT8)
     return verify_tp4(work, path, max_width=5)
 
 
@@ -33,7 +34,7 @@ def build(work):
             check_ready(ckpt, FP4)
             os.environ.update(CKPT=str(ckpt), CFG=str(work / CONFIG))
             if FP4:
-                run("bash", HERE / "fp4/export.sh")
+                run("bash", HERE / "fp4/export.sh", "short8" if SHORT8 else "four")
             else:
                 run("bash", HERE / "export.sh", "--speculative-token-capacity", "48")
             candidates = list((work / "cores/models").glob("*/*/model.safetensors"))
@@ -48,7 +49,7 @@ def build(work):
             run(
                 sys.executable,
                 *(
-                    [HERE / "fp4/optimize.py"]
+                    [HERE / "fp4/optimize.py", *(["--short8"] if SHORT8 else [])]
                     if FP4
                     else [SCRIPTS / "optimize_tp4_core.py", "--simt-small-projection"]
                 ),
@@ -73,7 +74,7 @@ def expected_rules(core):
     if FP4:
         from fp4.profile import placement
 
-        return placement(core)
+        return placement(core, short8=SHORT8)
     from generate_tp4_placement import generate_placement
 
     return generate_placement(core, "v2-dma")
@@ -99,7 +100,7 @@ def main(action):
     if FP4:
         from fp4.profile import launch
 
-        return launch(work, core, action == "check")
+        return launch(work, core, action == "check", short8=SHORT8)
     os.environ.update(
         FLARE_BIN=str(work / "bin/flare"),
         CONFIG=str(work / CONFIG),

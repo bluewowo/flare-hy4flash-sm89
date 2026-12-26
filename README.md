@@ -1,12 +1,12 @@
 # Hy4.1-Flash · 2 / 4 × RTX 4090 48 GB · Hyperflare
 
-用两张或四张 48 GB 版 RTX 4090 部署 **Hy4.1-Flash**。双卡用 MXFP4 路由专家，四卡用 FP8。两种配方均可从腾讯官方 BF16 权重开始，一条命令完成下载、转换、SM89 编译、本地签名和启动。
+用两张或四张 48 GB 版 RTX 4090 部署 **Hy4.1-Flash**。双卡用 MXFP4 路由专家，四卡用 FP8。两种部署方式均可从腾讯官方 BF16 权重开始，一条命令完成下载、转换、SM89 编译、本地签名和启动。
 
 ## 选择部署指南
 
 **Hy4.1-Flash** · [腾讯 Hy4.1 BF16 权重](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash)
 
-- **[Hy4.1 双卡指南 · TP2 MXFP4](sm89-hy4-flash/docs/HY41_TP2.md)** — 2 × 48 GB，4 路文本并发。
+- **[Hy4.1 双卡指南 · TP2 MXFP4](sm89-hy4-flash/docs/HY41_TP2.md)** — 2 × 48 GB，Short 八路或原四路。
 - **[Hy4.1 四卡指南 · TP4 FP8](QUICKSTART.md)** — 4 × 48 GB，8 路文本并发。
 
 **Hy4-Flash** · [腾讯 Hy4 FP8 权重](https://huggingface.co/tencent/Hy4-flash-FP8)
@@ -14,20 +14,20 @@
 - [Hy4 双卡指南 · TP2 MXFP4](sm89-hy4-flash/docs/PART1_TP2_MXFP4.md) — 2 × 48 GB，4 路文本并发。
 - [Hy4 四卡指南 · TP4 FP8](QUICKSTART.hy4.md) — 4 × 48 GB，8 路文本并发。
 
-四种配方的 API 模型名均为 `Hy4-Flash`，默认监听 `127.0.0.1:8075`。各自使用独立工作目录、签名密钥、核心和引擎。Hy4.1 两种配方可以共用一份官方 BF16 快照。多卡引擎为每个 rank 单独分配 Engram 就绪标记，修复多卡退出时的跨 CUDA 上下文等待问题。已有 Hy4.1 核心时，按卡数选择[双卡引擎升级](sm89-hy4-flash/docs/HY41_TP2.md#仅升级双卡引擎)或[四卡引擎升级](QUICKSTART.md#仅升级运行时)。
+所有配方的 API 模型名均为 `Hy4-Flash`，默认监听 `127.0.0.1:8075`。各自使用独立工作目录、签名密钥、核心和引擎。Hy4.1 各配方可以共用一份官方 BF16 快照。多卡引擎为每个 rank 单独分配 Engram 就绪标记，修复多卡退出时的跨 CUDA 上下文等待问题。已有 Hy4.1 核心时，按卡数选择[双卡引擎升级](sm89-hy4-flash/docs/HY41_TP2.md#仅升级双卡引擎)或[四卡引擎升级](QUICKSTART.md#仅升级运行时)。
 
 ## Hy4.1 双卡快速启动
 
-先按[Hy4.1 双卡指南](sm89-hy4-flash/docs/HY41_TP2.md)准备依赖、双向 P2P 和本地存储。使用 4096 预填充分块、DFly2.1 固定两枚草稿、四路并发。双卡参考机实测共享窗口 389,888 token。
+先按[Hy4.1 双卡指南](sm89-hy4-flash/docs/HY41_TP2.md)准备依赖、双向 P2P 和本地存储。下面部署 Short 八路版，每块预填充至多 2048 token，DFly2.1 固定两枚草稿。双卡参考机的八路共享窗口为 354,816 token。需要较大的共享窗口时可选[原四路入口](sm89-hy4-flash/hy41-tp2.sh)，分块 4096，参考窗口 389,888 token。
 
 ```bash
 git clone https://github.com/bluewowo/flare-hy4flash-sm89.git
 cd flare-hy4flash-sm89
 export CUDA_VISIBLE_DEVICES=0,1
-bash sm89-hy4-flash/hy41-tp2.sh up "$HOME/hy41-tp2"
+bash sm89-hy4-flash/hy41-tp2-short.sh up "$HOME/hy41-tp2-short"
 ```
 
-已有源权重时，在命令末尾加上 BF16 目录路径。首次构建完成后，用 `bash sm89-hy4-flash/hy41-tp2.sh serve "$HOME/hy41-tp2"` 重启。验收用同一入口的 `check` 和 `bench`，四路应看到 `C=4 active_peak=4`。
+已有源权重时，在命令末尾加上 BF16 目录路径。首次构建完成后，用 `bash sm89-hy4-flash/hy41-tp2-short.sh serve "$HOME/hy41-tp2-short"` 重启。验收用同一入口的 `check` 和 `bench`，八路应看到 `C=8 active_peak=8`。从四路切到八路须在新目录重新导出，旧工作目录可保留供回退。
 
 ## Hy4.1 四卡快速启动
 

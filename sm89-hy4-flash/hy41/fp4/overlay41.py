@@ -2,29 +2,35 @@ import struct
 import numpy as np
 
 
-def overlay(rank, cat, rt, changes, read_res, encoded, rank_index, reload_cubin):
+def overlay(rank, cat, rt, changes, read_res, encoded, rank_index, reload_cubin, *, short8=False):
     U = 1 << 20
-    w = next(a for a in rank.allocations if a.name == "device-37")
-    s = next(a for a in rank.allocations if a.name == "device-21")
-    assert w.nbytes == 44306 * U and s.nbytes == 682 * U
+    weights, scratch = ("device-39", "device-20") if short8 else ("device-37", "device-21")
+    w = next(a for a in rank.allocations if a.name == weights)
+    s = next(a for a in rank.allocations if a.name == scratch)
+    assert w.nbytes == (44308 if short8 else 44306) * U
+    assert s.nbytes == (566 if short8 else 682) * U
+    layers = 2 if short8 else 4
+    end_page = 42588 if short8 else 42918
+    dirty = (232 if short8 else 1) * U
+    start = (236 if short8 else 2) * U
     lo, hi = [
         next(
             v.offset
             for v in cat.views
             if v.name == f"weights.draft.layers[{i}].attention['qkv_a'].weight.values"
         )
-        for i in (0, 4)
+        for i in (0, layers)
     ]
     assert (
-        42258 * U < lo < 42260 * U < 42918 * U < hi < 42920 * U
-        and hi - lo < 680 * U
+        42258 * U < lo < 42260 * U < end_page * U < hi < (end_page + 2) * U
+        and start + hi - lo < s.nbytes
         and lo % 256 == hi % 256 == 0
     )
     assert not any(x.allocation == s.name for x in rank.initializers)
     for v in cat.views:
         if rank.allocations[v.allocation].name == w.name and lo < v.offset + v.nbytes and v.offset < hi:
             assert v.name.startswith("weights.draft.layers[") and v.offset >= lo and v.offset + v.nbytes <= hi
-    addr = s.address + 2 * U
+    addr = s.address + start
     count = 0
     for x in list(rank.initializers):
         b = x.destination_offset
@@ -34,9 +40,9 @@ def overlay(rank, cat, rt, changes, read_res, encoded, rank_index, reload_cubin)
             y = rank.initializers.add()
             y.CopyFrom(x)
             y.allocation = s.name
-            y.destination_offset = 2 * U + b - lo
+            y.destination_offset = start + b - lo
             count += 1
-    assert count == 88
+    assert count == 22 * layers
     mod = "hy41-restore-draft"
     j = len(rank.resources)
     fid = len(rank.functions)
@@ -55,7 +61,7 @@ def overlay(rank, cat, rt, changes, read_res, encoded, rank_index, reload_cubin)
         k.function = fid
         k.grid.extend([512, 1, 1])
         k.block.extend([256, 1, 1])
-        for ptr in (addr, w.address + lo, s.address + U):
+        for ptr in (addr, w.address + lo, s.address + dirty):
             k.arguments.add(data=struct.pack("<Q", ptr))
         k.arguments.add(data=struct.pack("<I", (hi - lo) // 16 if read else 0))
         return node
@@ -70,8 +76,10 @@ def overlay(rank, cat, rt, changes, read_res, encoded, rank_index, reload_cubin)
     for g in rank.graphs:
         z = changes[g.resource] if g.resource in changes else read_res(rank, g.resource)
         src = refs(z, w.address + lo, w.address + hi)
-        hits = refs(z, addr, s.address + s.nbytes)
-        if not (src or hits or g.name.startswith("vision")):
+        hits = refs(z, s.address + dirty if short8 else addr, s.address + s.nbytes)
+        if short8 and g.name.startswith("speculative"):
+            assert not refs(z, s.address + 182 * U, s.address + s.nbytes), g.name
+        if not (src or hits or g.name.startswith("vision") or (short8 and g.name.startswith("prefill"))):
             continue
         assert not (src and hits), g.name
         off = 0
@@ -87,6 +95,16 @@ def overlay(rank, cat, rt, changes, read_res, encoded, rank_index, reload_cubin)
         ns = [parse(rt.Node) for _ in range(g.node_count)]
         es = [parse(rt.Edge) for _ in range(g.edge_count)]
         assert off == len(z)
+        if short8 and g.name in ("prefill128", "prefill256"):
+            # These captures preserve the two draft layers. Leave any prior dirty state intact.
+            assert not src and not hits
+            assert not refs(z, s.address + 70 * U, s.address + s.nbytes)
+            for nd in ns:
+                if nd.HasField("copy"):
+                    for endpoint in (nd.copy.destination, nd.copy.source):
+                        if endpoint.allocation == s.name:
+                            assert endpoint.offset + nd.copy.nbytes < dirty
+            continue
         if src:
             assert g.name.startswith("speculative") and g.name.endswith(("x2", "x3"))
             nfix = 0
@@ -119,5 +137,6 @@ def overlay(rank, cat, rt, changes, read_res, encoded, rank_index, reload_cubin)
         g.node_count = len(ns)
         g.edge_count = len(es)
         changes[g.resource] = b"".join(map(encoded, ns + es))
-    assert readers == 6 and patched == 444 and writers == 12, (readers, patched, writers)
+    expected = (10, 370, 8) if short8 else (6, 444, 12)
+    assert (readers, patched, writers) == expected, (readers, patched, writers)
     print("DFly2.1 scratch overlay", rank.rank, "MiB", (hi - lo) / U, readers, patched, writers, flush=True)

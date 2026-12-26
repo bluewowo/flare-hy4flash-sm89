@@ -78,15 +78,16 @@ def test_signature_and_graph_contract(tmp_path, tp):
         header = json.dumps({"flare.manifest": {"data_offsets": [0, len(body)]}}).encode()
         path.write_bytes(struct.pack("<Q", len(header)) + header + body)
 
-    def sign(max_active, width=3):
+    def sign(max_active, width=3, *, short=False, omit=None):
         del m.ranks[:], dep.ranks[:], core.deployments[:], m.deployments[:]
         for i in range(tp):
             rank = c.RankBody(rank=i)
             rank.execution.max_active = max_active
-            batches = (1, 2, 4) if tp == 2 else (1, 2, 4, 6, 8)
+            batches = (1, 2, 4) if tp == 2 and not short else (1, 2, 4, 6, 8)
             names = [f"speculative{b}x{w}" for b in batches for w in range(1, width + 1)]
             names += [f"{op}{b}" for op in ("resume", "init", "restore", "snapshot") for b in batches]
-            names += [f"prefill{n}" for n in (128, 256, 512, *range(1024, 8193, 1024))]
+            chunks = (128, 256, 512, 1024, 1536, 2048) if short else (128, 256, 512, *range(1024, 8193, 1024))
+            names += [f"prefill{n}" for n in chunks if n != omit]
             for name in names + ["vision256", "vision1024", "vision4096", "vision16384"]:
                 rank.graphs.add(name=name)
             sr = m.ranks.add(rank=i, body=rank.SerializeToString())
@@ -108,6 +109,17 @@ def test_signature_and_graph_contract(tmp_path, tp):
             tp4.verify(tmp_path, path, max_width=5)
         sign(8, width=5)
         assert tp4.verify(tmp_path, path, max_width=5) == m.signer.hex()
+    else:
+        with pytest.raises(ValueError, match="max_active"):
+            tp4.verify(tmp_path, path, 2, fixed_tp2=True, short8=True)
+        sign(8, short=True, omit=1536)
+        with pytest.raises(ValueError, match="prefill catalog"):
+            tp4.verify(tmp_path, path, 2, fixed_tp2=True, short8=True)
+        sign(8, short=True)
+        assert tp4.verify(tmp_path, path, 2, fixed_tp2=True, short8=True) == m.signer.hex()
+        with pytest.raises(ValueError, match="max_active"):
+            tp4.verify(tmp_path, path, 2, fixed_tp2=True)
+        sign(4)
     wrong = dict(profile, public_key=list(bytes(32)))
     (tmp_path / tp4.PROFILE).write_text(json.dumps([wrong]))
     with pytest.raises(ValueError, match="local publisher"):

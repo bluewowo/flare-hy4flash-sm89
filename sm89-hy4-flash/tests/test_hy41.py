@@ -77,6 +77,11 @@ def test_tp2_rejects_wrong_recipe_and_unsupported_checks(tmp_path):
     assert "Wrong recipe" in launch("hy41-tp2.sh", "setup", w).stderr
     marker.write_text("hy41-tp2-mxfp4-4096")
     assert "Wrong recipe" in launch("hy41.sh", "setup", w).stderr
+    assert "Wrong recipe" in launch("hy41-tp2-short.sh", "setup", w).stderr
+    assert marker.read_text() == "hy41-tp2-mxfp4-4096"
+    marker.write_text("hy41-tp2-mxfp4-short8")
+    assert "Wrong recipe" in launch("hy41-tp2.sh", "setup", w).stderr
+    assert marker.read_text() == "hy41-tp2-mxfp4-short8"
     for script in ("tp4.sh", "tp2.sh"):
         assert "separate" in launch(script, "setup", w).stderr
     for action in ("audit", "mixed", "long"):
