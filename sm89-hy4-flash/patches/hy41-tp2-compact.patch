@@ -1,0 +1,124 @@
+--- a/helios/src/runtime_core/selection.rs
++++ b/helios/src/runtime_core/selection.rs
+@@ -397,10 +397,38 @@
+                 .filter(|g| matches!(g.kind.as_str(), "init" | "restore" | "snapshot" | "resume"))
+                 .map(|g| g.batch_capacity)
+                 .collect();
++            // Fixed verification already selects the full width for each supported batch.
++            // Only release the redundant graphs after all rank-local filters have run.
++            let compact = multi_rank && active == prepared && prepared == 8
++                && config["prefill_chunk_size"].as_u64() == Some(2048)
++                && !adaptive && fixed == Some(3)
++                && selected_token_capacity >= 3 * prepared as u64
++                && lifecycle_batches.contains(&1)
++                && lifecycle_batches.contains(&(prepared as u64))
++                && lifecycle_batches.iter().all(|&batch| execution.graphs.iter().any(|g| {
++                    g.kind == "speculative" && g.batch_capacity == batch
++                        && g.token_capacity == 3 && g.packed_token_capacity == batch * 3
++                        && g.sampling_mode == "general"
++                }));
++            if compact {
++                let sizes = execution.graphs.iter()
++                    .filter(|g| g.kind == "prefill" && g.batch_capacity == 1)
++                    .map(|g| g.token_capacity);
++                let first = sizes.clone().min();
++                let last = sizes.max();
++                execution.graphs.retain(|g| match g.kind.as_str() {
++                    "prefill" if g.batch_capacity == 1 =>
++                        Some(g.token_capacity) == first || Some(g.token_capacity) == last,
++                    "speculative" if g.token_capacity == 1 => g.batch_capacity == 1,
++                    _ => true,
++                });
++            }
+             for batch in &lifecycle_batches {
+                 for kind in ["init", "restore", "snapshot", "resume", if enabled { "speculative" } else { "decode" }] {
+                     if !execution.graphs.iter().any(|g| g.kind == kind && g.batch_capacity == *batch
+-                        && (kind != "speculative" || g.token_capacity == 1)) {
++                        && (kind != "speculative" || g.token_capacity == 1
++                            || (compact && *batch > 1 && g.token_capacity == 3
++                                && g.packed_token_capacity == 3 * *batch))) {
+                         return Err(invalid(format!("rank {rank} lacks {kind} graph for batch {batch} within selected generation geometry")));
+                     }
+                 }
+@@ -1564,6 +1592,58 @@
+     }
+ 
+     #[test]
++    fn compact_fixed_catalog_preserves_short_tails_and_rejects_incomplete_coverage() {
++        fn fixture() -> Core {
++            let mut source = core();
++            let e = source.execution.as_mut().unwrap();
++            e.max_active = 8;
++            e.graphs.retain(|g| g.kind != "speculative" || g.token_capacity <= 3);
++            let extra: Vec<_> = e.graphs.iter().filter(|g| g.batch_capacity == 4).cloned().collect();
++            for batch in [6, 8] {
++                for mut g in extra.clone() {
++                    g.name = format!("{}-{batch}", g.name);
++                    g.batch_capacity = batch;
++                    if g.kind == "speculative" {
++                        g.packed_token_capacity = batch * g.token_capacity;
++                    }
++                    e.graphs.push(g);
++                }
++            }
++            for tokens in [128, 256, 512, 1024, 1536, 2048] {
++                e.graphs.push(wire::ExecutionGraph {
++                    name: format!("prefill{tokens}"), kind: "prefill".into(),
++                    sampling_mode: "general".into(), batch_capacity: 1, token_capacity: tokens,
++                    ..Default::default()
++                });
++            }
++            refresh_graph_resources(&mut source);
++            source
++        }
++        let options = LoadOptions {
++            max_concurrency: Some(8), mtp_draft_tokens: Some(2),
++            adaptive_verification: Some(false), ..Default::default()
++        };
++        let mut cfg = config();
++        cfg["speculative_widths"] = serde_json::json!([1, 2, 3]);
++        cfg["prefill_chunk_size"] = 2048.into();
++        let mut ranks = vec![fixture(), fixture()];
++        options.select(&mut ranks, &mut cfg.clone()).unwrap();
++        for rank in ranks {
++            let graphs = rank.execution.unwrap().graphs;
++            let widths: Vec<_> = graphs.iter().filter(|g| g.kind == "prefill")
++                .map(|g| g.token_capacity).collect();
++            assert_eq!(widths, [128, 2048]);
++            assert_eq!(graphs.iter().filter(|g| g.kind == "speculative").count(), 6);
++            assert!(graphs.iter().any(|g| g.name == "speculative1x1"));
++        }
++        let mut source = fixture();
++        source.execution.as_mut().unwrap().graphs.retain(|g|
++            !(g.kind == "speculative" && g.batch_capacity == 6 && g.token_capacity == 3));
++        refresh_graph_resources(&mut source);
++        assert!(options.select(&mut [fixture(), source], &mut cfg).is_err());
++    }
++
++    #[test]
+     fn every_concurrency_and_width_reduction_selects_only_required_graphs() {
+         for concurrency in 1usize..=4 {
+             for drafts in 0..=5 {
+--- a/helios/src/model/catalog.rs
++++ b/helios/src/model/catalog.rs
+@@ -180,8 +180,19 @@
+     }
+     if !config.speculative_widths.is_empty() {
+         let has_wider_width = config.speculative_widths.iter().any(|&width| width > 1);
++        // Require a full packed replacement on every batch and a singleton fallback.
++        let compact = config.limits.request_slots == 8 && config.limits.prefill_chunk_size == 2048
++            && config.speculative_fixed_width == Some(3)
++            && config.speculative_token_capacity >= 3 * config.limits.request_slots
++            && required_batches.contains(&1)
++            && required_batches.contains(&config.limits.request_slots)
++            && required_batches.iter().all(|&batch| manifest.graphs.iter().any(|g| {
++                g.kind == GraphKind::Speculative && g.batch_capacity == batch
++                    && g.token_capacity == 3 && g.packed_token_capacity == batch * 3
++                    && g.sampling_mode == SamplingMode::General
++            }));
+         for &batch in &required_batches {
+-            if !manifest.graphs.iter().any(|graph| {
++            if !(compact && batch > 1) && !manifest.graphs.iter().any(|graph| {
+                 graph.kind == GraphKind::Speculative
+                     && graph.batch_capacity == batch
+                     && graph.token_capacity == 1

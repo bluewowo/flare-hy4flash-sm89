@@ -77,9 +77,12 @@ if [[ ! -d runtime ]]; then
         (cd "$tree" && git apply "$pack/patches/hy41-tp4-full-batch.patch")
     elif [[ ${1:-} == hy41-tp2-mxfp4-4096 ]]; then
         (cd "$tree" && git apply "$pack/patches/helios-hy41-tp2.patch")
-    elif [[ ${1:-} == hy41-tp2-mxfp4-short8 ]]; then
-        # The eight-slot profile keeps all six prefill capacities resident.
+    elif [[ ${1:-} == hy41-tp2-mxfp4-short8 || ${1:-} == hy41-tp2-mxfp4-short8c ]]; then
+        # Both eight-slot profiles export the same full catalog.
         (cd "$tree" && git apply --exclude=helios/src/runtime_core/selection.rs "$pack/patches/helios-hy41-tp2.patch")
+        if [[ $1 == hy41-tp2-mxfp4-short8c ]]; then
+            (cd "$tree" && git apply "$pack/patches/hy41-tp2-compact.patch")
+        fi
     fi
     mv "$tree" runtime
 fi

@@ -1,17 +1,18 @@
 # Hy4.1-Flash 双卡 MXFP4 部署
 
-**腾讯 Hy4.1 BF16 → 双卡 TP2 MXFP4**。按同时处理的请求数和所需共享窗口选择入口。两版使用同一份 BF16 源权重，各自生成签名、引擎、放置表和核心。
+**腾讯 Hy4.1 BF16 → 双卡 TP2 MXFP4**。按同时处理的请求数和所需共享窗口选择入口。三版使用同一份 BF16 源权重，各自生成签名、引擎、放置表和核心。
 
 | 双卡入口 | 文本并发上限 | 每块预填充上限 | 参考机共享窗口 |
 | --- | ---: | ---: | ---: |
+| [C 版八路，优先共享窗口](../hy41-tp2-c.sh) | 8 | 2048 | 380,416 token |
 | [Short 八路](../hy41-tp2-short.sh) | 8 | 2048 | 354,816 token |
 | [原四路](../hy41-tp2.sh) | 4 | 4096 | 389,888 token |
 
-窗口由所有请求的输入和输出共享，实际值以 `/v1/models` 为准。Short 只对小块预填充省去不必要的草稿回读，仍可将长输入分块处理。
+窗口由所有请求的输入和输出共享，实际值以 `/v1/models` 为准。C 版与 Short 使用相同的权重精度。C 版多出 25,600 token，Short 适合对中短输入和大图首字延迟敏感的应用。
 
 [准备双卡主机](#准备双卡主机) · [首次部署](#首次部署) · [本地签名](#双卡本地签名) · [验收](#验收与故障定位) · [重启](#重启双卡服务) · [升级](#仅升级双卡引擎)
 
-两版都支持一路视觉编码。DFly2.1 每轮提议两枚草稿，由主模型验证。为兼容已有客户端，Hy4.1 对外仍用模型名 `Hy4-Flash`，接口地址 `http://127.0.0.1:8075/v1`。这里部署腾讯基础权重，不含外加方向向量、显卡资源切换程序或其他服务配置。
+三版都支持一路视觉编码。DFly2.1 每轮提议两枚草稿，由主模型验证。为兼容已有客户端，Hy4.1 对外仍用模型名 `Hy4-Flash`，接口地址 `http://127.0.0.1:8075/v1`。这里部署腾讯基础权重，不含外加方向向量、显卡资源切换程序或其他服务配置。
 
 ## 主机和权重
 
@@ -57,14 +58,22 @@ git clone https://github.com/bluewowo/flare-hy4flash-sm89.git
 cd flare-hy4flash-sm89
 export RUSTUP_TOOLCHAIN=1.94.1
 export CUDA_VISIBLE_DEVICES=0,1
-W="$HOME/hy41-tp2-short"
-ENTRY=sm89-hy4-flash/hy41-tp2-short.sh
+W="$HOME/hy41-tp2-c"
+ENTRY=sm89-hy4-flash/hy41-tp2-c.sh
 bash "$ENTRY" up "$W"
 ```
 
 默认源目录是 `$W.bf16`。已有完整快照时将最后一行改为 `bash "$ENTRY" up "$W" /models/Hy4.1-flash`。传入显式路径时只读该目录。无需提前导出 TP4，也无需安装其他推理框架。
 
-如需原四路版，在同一仓库根目录用下面三行替换上面的最后三行。后续所有命令均使用所选版本的 `ENTRY` 和 `W`，包括在新终端验收、重启和升级时。两版共用默认端口，切换前先停止原服务。
+如需 Short 八路版，将上例最后三行换成下面三行。
+
+```bash
+W="$HOME/hy41-tp2-short"
+ENTRY=sm89-hy4-flash/hy41-tp2-short.sh
+bash "$ENTRY" up "$W"
+```
+
+如需原四路版，使用下面三行。后续所有命令均使用所选版本的 `ENTRY` 和 `W`，包括在新终端验收、重启和升级时。三版共用默认端口，切换前先停止原服务。
 
 ```bash
 W="$HOME/hy41-tp2"
@@ -89,7 +98,7 @@ bash "$ENTRY" check "$W"
 bash "$ENTRY" serve "$W"
 ```
 
-首次初始化后，用 `cat "$W/tensor-parallel"` 核对工作区。Short 八路为 `hy41-tp2-mxfp4-short8`，原四路为 `hy41-tp2-mxfp4-4096`。两版的检查点路径均为各自的 `$W/mxfp4/checkpoint`。切换版本请新建工作区重新导出。手改标记或只改启动并发数会导致计算图和放置表不匹配。直接运行 `hy41.sh` 会选择四卡。
+首次初始化后，用 `cat "$W/tensor-parallel"` 核对工作区。C 版为 `hy41-tp2-mxfp4-short8c`，Short 八路为 `hy41-tp2-mxfp4-short8`，原四路为 `hy41-tp2-mxfp4-4096`。三版的检查点路径均为各自的 `$W/mxfp4/checkpoint`。切换版本请新建工作区重新导出。手改标记或只改启动并发数会导致计算图和放置表不匹配。直接运行 `hy41.sh` 会选择四卡。
 
 ## 双卡本地签名
 
@@ -105,27 +114,43 @@ bash "$ENTRY" serve "$W"
 2. `offline` 核对 91 个分片、2,136 个张量和 369 个抽样余弦值，每项须大于 0.98。用真实 DFly2.1 辅助参数和受控输入检查校正逻辑。MXFP4 有量化误差，抽样不能证明任务准确率与 BF16 一致。
 3. [导出脚本](../hy41/fp4/export.sh) 按表中并发和分块上限生成 TP2 图，固定两枚草稿并启用 CSF 专家尺度压缩。路由专家走 SM89 MXFP4，稠密预填充按形状使用混合 FP8。导出完成先校验核心、部署及两个 rank 的签名，再做图优化。
 4. [图优化](../hy41/fp4/optimize.py) 对比 DSA 索引内核输出，重叠视觉 DMA、共享专家和路由计算。把草稿的部分权重放进预填充临时区，大图写入后标记失效，验证前按需恢复。单路三行验证图对 42 层共 126 个 BF16 注意力矩阵做可逆重排，其他图使用前还原。构建阶段检查每个 warp 的例外值数量，布局不匹配时停止。
-5. [双卡运行时](../patches/helios-hy41-tp2.patch) 在四路模式保留 128、256、1024、4096 四种预填充图。Short 八路保留 128、256、512、1024、1536、2048 六种图。短文本优先小图，独占长文本优先填满大图。已有合法候选能覆盖全部待验证请求时，优先用一次批处理完成。长文本后缀保留可选缓存切点。双卡和四卡都在各自 CUDA 上下文分配 Engram 就绪标记。
+5. [双卡运行时](../patches/helios-hy41-tp2.patch) 在四路模式保留 128、256、1024、4096 四种预填充图。C 版保留 128 和 2048。Short 八路保留 128、256、512、1024、1536、2048 六种图。短文本优先小图，独占长文本优先填满大图。已有合法候选能覆盖全部待验证请求时，优先用一次批处理完成。长文本后缀保留可选缓存切点。双卡和四卡都在各自 CUDA 上下文分配 Engram 就绪标记。
 6. 修改图后同步更新部署清单、rank 与文件定位信息，使用本机密钥重新签名。启动前核对签名、图、放置表和本机公钥。保留 `--memory-limit=-1110M` 显存余量。不要把这个放置表用于原始导出或另一版核心。
 
-### Short 八路如何复用临时显存
+### 八路如何复用临时显存
 
-每卡将两层草稿权重的副本放在预填充临时区。大块预填充或视觉编码可能覆盖副本，运行时标记副本失效，下一次需要草稿时从主机恢复。[图改写脚本](../hy41/fp4/overlay41.py) 检查 128 和 256 两张图的地址与复制范围。通过检查后，这两张图沿用之前的有效状态。连续短输入可以复用已有副本，大图后接小图也不会把失效副本误当成有效。首次使用或副本已失效时仍需恢复。
+每卡将两层草稿权重的副本放在预填充临时区。大块预填充或视觉编码可能覆盖副本，运行时标记副本失效，下一次需要草稿时从主机恢复。[图改写脚本](../hy41/fp4/overlay41.py) 检查 128 和 256 两张图的地址与复制范围。通过检查后，这两张图沿用之前的有效状态。C 版在加载阶段只保留其中的 128 图。连续短输入可以复用已有副本，大图后接小图也不会把失效副本误当成有效。首次使用或副本已失效时仍需恢复。
 
 新工作区的 `ignition.toml` 将 `scheduler_checkpoint_extra_work_fraction` 设为 `0.20`。这个比例限制调度器为保留前缀缓存切点可接受的额外工作量。主机前缀缓存预算仍为 64G。共享窗口取决于剩余显存，八路并发也不保证单路解码更快。
 
+### C 版如何扩大共享窗口
+
+两种八路配方都导出六种预填充图，签名覆盖完整导出。C 版在独立工作区编译 [图选择补丁](../patches/hy41-tp2-compact.patch)。运行时先做常规过滤，再按两枚草稿、固定宽度 3 和完整打包容量检查各批次。只加载最小和最大的单路预填充图。保留每种批量的满宽验证图、单路宽度 1、所有生命周期图和视觉档。更换验证深度或启用自适应会改变这一前提。
+
+[放置表生成器](../hy41/fp4/profile.py) 逐卡检查额外的 12 个分配。每卡把一个 36 MiB 视觉缓冲区和 11 个 2 MiB 小分配映射到主机。活动 KV 留在显存，前缀缓存仍为 64G。布局、签名或载荷定位不匹配时，保留原工作区，使用源权重在空目录重建。请勿直接修改 `tensor-parallel` 或跨工作区复制引擎、放置表和密钥。
+
+| 双卡参考负载 | Short 八路 | C 版八路 |
+| --- | ---: | ---: |
+| 32K 冷预填充，token/s | 9,907 | 9,889 |
+| 单路六题各 512 token，解码 token/s | 126.94 | 126.90 |
+| 八路各 512 token，合计 token/s | 505.2 | 504.2 |
+| 432 token 提示首字，毫秒 | 136.5 | 174.3 |
+| 1792 像素单图三次中位耗时，秒 | 0.928 | 1.329 |
+
+参考机为两张 48 GB RTX 4090。C 版在 380,210 token 冷输入中找回了中段标记。窗口还要给模板、工具、输出和其他并发请求留空间。表中数据来自同一签名核心上的两种运行配置。公开脚本用已有八路原始导出重新打包，核对了两卡执行内容与放置表。公开构建的运行时单独做了编译和离线测试，未用它重跑整套 GPU 测速。
+
 ## 验收与故障定位
 
-在仓库根目录打开第二个终端，使用相同端口。下例为 Short 八路，原四路请替换 `W` 和 `ENTRY`。只在服务空闲时运行基准。
+在仓库根目录打开第二个终端，使用相同端口。下例为 C 版，其他配方请替换 `W` 和 `ENTRY`。只在服务空闲时运行基准。
 
 ```bash
 curl -fsS http://127.0.0.1:8075/v1/models
-W="$HOME/hy41-tp2-short"
-ENTRY=sm89-hy4-flash/hy41-tp2-short.sh
+W="$HOME/hy41-tp2-c"
+ENTRY=sm89-hy4-flash/hy41-tp2-c.sh
 bash "$ENTRY" bench "$W"
 ```
 
-Short 八路应显示 `max_concurrency=8`、`prefill_chunk_size=2048` 和 `C=8 active_peak=8`。原四路对应 `max_concurrency=4`、`prefill_chunk_size=4096` 和 `C=4 active_peak=4`。核对实际 `max_model_len`、算术、红蓝单图、工具参数与长文检索。正常停止可在前台按 Ctrl+C，确认显存释放后再启动。局域网部署使用 `FLARE_HOST` 指定可信内网地址，用 `FLARE_PORT` 改端口，并由受控网关限制访问。
+两种八路配方均应显示 `max_concurrency=8`、`prefill_chunk_size=2048` 和 `C=8 active_peak=8`。原四路对应 `max_concurrency=4`、`prefill_chunk_size=4096` 和 `C=4 active_peak=4`。核对实际 `max_model_len`、算术、红蓝单图、工具参数与长文检索。正常停止可在前台按 Ctrl+C，确认显存释放后再启动。局域网部署使用 `FLARE_HOST` 指定可信内网地址，用 `FLARE_PORT` 改端口，并由受控网关限制访问。
 
 | 两张 48 GB RTX 4090 原四路参考数据 | 实测 |
 | --- | ---: |
@@ -143,27 +168,27 @@ Short 八路应显示 `max_concurrency=8`、`prefill_chunk_size=2048` 和 `C=8 a
 
 ## 重启双卡服务
 
-等 `/metrics` 中的 `flare_active_requests` 和 `flare_pending_requests` 都为 0，在原终端按 Ctrl+C，确认进程退出。在仓库根目录用相同卡序和工作目录执行以下命令。下例为 Short 八路，原四路请替换 `W` 和 `ENTRY`。正常重启会复用 `cores/optimized/model.safetensors` 及 `bin/flare.placement.json`。
+等 `/metrics` 中的 `flare_active_requests` 和 `flare_pending_requests` 都为 0，在原终端按 Ctrl+C，确认进程退出。在仓库根目录用相同卡序和工作目录执行以下命令。下例为 C 版，其他配方请替换 `W` 和 `ENTRY`。正常重启会复用 `cores/optimized/model.safetensors` 及 `bin/flare.placement.json`。
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0,1
-W="$HOME/hy41-tp2-short"
-ENTRY=sm89-hy4-flash/hy41-tp2-short.sh
+W="$HOME/hy41-tp2-c"
+ENTRY=sm89-hy4-flash/hy41-tp2-c.sh
 bash "$ENTRY" check "$W"
 bash "$ENTRY" serve "$W"
 ```
 
 ## 仅升级双卡引擎
 
-适用于已有 Hy4.1 TP2 MXFP4 核心、保持配方不变且需要重编运行时的部署。先正常停止服务和自动重启程序。只更新 Git 仓库会继续复用工作目录里的二进制。确认原密钥对可用后，在仓库根目录执行以下命令，保留核心、配置、密钥和放置表。以下示例使用 Short 八路。原四路请先把 `W` 和 `ENTRY` 换成[首次部署](#首次部署)中的四路组合。
+适用于已有 Hy4.1 TP2 MXFP4 核心、保持配方不变且需要重编运行时的部署。先正常停止服务和自动重启程序。只更新 Git 仓库会继续复用工作目录里的二进制。确认原密钥对可用后，在仓库根目录执行以下命令，保留核心、配置、密钥和放置表。以下示例使用 C 版。其他配方请先把 `W` 和 `ENTRY` 换成[首次部署](#首次部署)中对应的组合。
 
 ```bash
 set -eu
 git pull --ff-only
 export CUDA_VISIBLE_DEVICES=0,1
 export RUSTUP_TOOLCHAIN=1.94.1
-W="$HOME/hy41-tp2-short"
-ENTRY=sm89-hy4-flash/hy41-tp2-short.sh
+W="$HOME/hy41-tp2-c"
+ENTRY=sm89-hy4-flash/hy41-tp2-c.sh
 bash "$ENTRY" check "$W"
 backup=$(mktemp -d "$W/engine-backup.XXXXXXXX")
 echo "$backup"

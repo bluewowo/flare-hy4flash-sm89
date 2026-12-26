@@ -48,7 +48,14 @@ def check_imports(work):
 
 def short_profile(work):
     marker = work / "tensor-parallel"
-    return marker.is_file() and marker.read_text().strip() == "hy41-tp2-mxfp4-short8"
+    return marker.is_file() and marker.read_text().strip() in {
+        "hy41-tp2-mxfp4-short8", "hy41-tp2-mxfp4-short8c"
+    }
+
+
+def compact_profile(work):
+    marker = work / "tensor-parallel"
+    return marker.is_file() and marker.read_text().strip() == "hy41-tp2-mxfp4-short8c"
 
 
 def initialize(work):

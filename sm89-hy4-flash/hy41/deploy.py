@@ -88,7 +88,9 @@ def expected_rules(core):
     if FP4:
         from fp4.profile import placement
 
-        return placement(core, short8=SHORT8)
+        from tp4 import compact_profile
+
+        return placement(core, short8=SHORT8, compact=compact_profile(Path(os.environ["WORK_DIR"])))
     from generate_tp4_placement import generate_placement
 
     return generate_placement(core, "v2-dma")

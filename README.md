@@ -6,7 +6,7 @@
 
 **Hy4.1-Flash** · [腾讯 Hy4.1 BF16 权重](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash)
 
-- **[Hy4.1 双卡指南 · TP2 MXFP4](sm89-hy4-flash/docs/HY41_TP2.md)** — 2 × 48 GB，Short 八路或原四路。
+- **[Hy4.1 双卡指南 · TP2 MXFP4](sm89-hy4-flash/docs/HY41_TP2.md)** — 2 × 48 GB，C 版八路、Short 八路或四路。
 - **[Hy4.1 四卡指南 · TP4 FP8](QUICKSTART.md)** — 4 × 48 GB，8 路文本并发，推荐 4096 分块。
 
 **Hy4-Flash** · [腾讯 Hy4 FP8 权重](https://huggingface.co/tencent/Hy4-flash-FP8)
@@ -18,16 +18,16 @@
 
 ## Hy4.1 双卡快速启动
 
-先按[Hy4.1 双卡指南](sm89-hy4-flash/docs/HY41_TP2.md)准备依赖、双向 P2P 和本地存储。下面部署 Short 八路版，每块预填充至多 2048 token，DFly2.1 固定两枚草稿。双卡参考机的八路共享窗口为 354,816 token。需要较大的共享窗口时可选[原四路入口](sm89-hy4-flash/hy41-tp2.sh)，分块 4096，参考窗口 389,888 token。
+先按[Hy4.1 双卡指南](sm89-hy4-flash/docs/HY41_TP2.md)准备依赖、双向 P2P 和本地存储。下面部署侧重共享窗口的 C 版八路，每块预填充至多 2048 token，DFly2.1 固定两枚草稿。双卡参考机的八路共享窗口为 380,416 token。若更看重中短提示和大图的首字延迟，可选 [Short 八路](sm89-hy4-flash/hy41-tp2-short.sh)（354,816 token）。并发需求较低时可选[原四路入口](sm89-hy4-flash/hy41-tp2.sh)，分块 4096，参考窗口 389,888 token。
 
 ```bash
 git clone https://github.com/bluewowo/flare-hy4flash-sm89.git
 cd flare-hy4flash-sm89
 export CUDA_VISIBLE_DEVICES=0,1
-bash sm89-hy4-flash/hy41-tp2-short.sh up "$HOME/hy41-tp2-short"
+bash sm89-hy4-flash/hy41-tp2-c.sh up "$HOME/hy41-tp2-c"
 ```
 
-已有源权重时，在命令末尾加上 BF16 目录路径。首次构建完成后，用 `bash sm89-hy4-flash/hy41-tp2-short.sh serve "$HOME/hy41-tp2-short"` 重启。验收用同一入口的 `check` 和 `bench`，八路应看到 `C=8 active_peak=8`。从四路切到八路须在新目录重新导出，旧工作目录可保留供回退。
+已有源权重时，在命令末尾加上 BF16 目录路径。首次构建完成后，用 `bash sm89-hy4-flash/hy41-tp2-c.sh serve "$HOME/hy41-tp2-c"` 重启。验收用同一入口的 `check` 和 `bench`，八路应看到 `C=8 active_peak=8`。切换配方时用独立工作目录重新构建，可复用 BF16 源目录，旧工作目录可保留供回退。
 
 ## Hy4.1 四卡快速启动
 

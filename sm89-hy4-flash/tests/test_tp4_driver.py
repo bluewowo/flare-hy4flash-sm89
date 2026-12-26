@@ -208,3 +208,46 @@ def test_setup_rejects_archive_nested_in_unrelated_git_tree(tmp_path, tp):
     assert result.returncode == 2 and "git clone" in result.stderr
     assert not (work / "venv").exists()
     assert not (work / tp4.KEY).exists()
+
+
+def test_compact_workspace_keeps_short_export_and_separate_runtime(tmp_path):
+    work = tmp_path / "private"
+    work.mkdir(mode=0o700)
+    marker = work / "tensor-parallel"
+    for tag, entry in (("short8", "hy41-tp2-c.sh"), ("short8c", "hy41-tp2-short.sh")):
+        marker.write_text("hy41-tp2-mxfp4-" + tag)
+        assert tp4.short_profile(work)
+        assert tp4.compact_profile(work) == (tag == "short8c")
+        result = subprocess.run(["bash", KIT / entry, "setup", work], capture_output=True)
+        assert result.returncode == 1 and b"Wrong recipe" in result.stderr
+        assert marker.read_text() == "hy41-tp2-mxfp4-" + tag
+
+
+def test_compact_placement_requires_exact_layout_and_verification(monkeypatch):
+    from types import SimpleNamespace as Obj
+
+    monkeypatch.syspath_prepend(str(KIT / "hy41"))
+    from fp4.profile import _COMPACT_MIB, add_compact_rules, check_compact_rank
+
+    rank = Obj(rank=0, allocations=[
+        Obj(name=name, memory=0, nbytes=size << 20, HasField=lambda key: key == "address")
+        for name, size in _COMPACT_MIB.items()
+    ], execution=Obj(graphs=[
+        Obj(batch_capacity=b, token_capacity=w, packed_token_capacity=b*w,
+            kind="speculative", sampling_mode="general")
+        for b, w in [(1, 1), (1, 3), (2, 3), (4, 3), (6, 3), (8, 3)]
+    ]))
+    check_compact_rank(rank)
+    rules = []
+    add_compact_rules(rules)
+    assert len(rules) == 12 and sum(r["size_mib"] for r in rules) == 58
+    assert all(r["host_ranges_mib"] == [[0, r["size_mib"]]] for r in rules)
+    with pytest.raises(ValueError, match="overlap"):
+        add_compact_rules(rules)
+    rank.execution.graphs[-1].packed_token_capacity = 23
+    with pytest.raises(ValueError, match="full fixed-width"):
+        check_compact_rank(rank)
+    rank.execution.graphs[-1].packed_token_capacity = 24
+    rank.allocations[0].nbytes += 1
+    with pytest.raises(ValueError, match="Unexpected compact allocation"):
+        check_compact_rank(rank)

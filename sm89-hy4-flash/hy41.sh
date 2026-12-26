@@ -14,7 +14,7 @@ if [[ ${1:-} == --tp4-tuned ]]; then
     recipe=hy41-tp4-k128-4096-tuned
     bench_chunk=4096
     shift
-elif [[ ${1:-} == --tp2 || ${1:-} == --tp2-short ]]; then
+elif [[ ${1:-} == --tp2 || ${1:-} == --tp2-short || ${1:-} == --tp2-c ]]; then
     variant=$1
     shift
     tp=2
@@ -23,13 +23,16 @@ elif [[ ${1:-} == --tp2 || ${1:-} == --tp2-short ]]; then
     fmt=mxfp4
     options=(--fp4)
     bench_chunk=4096
-    if [[ $variant == --tp2-short ]]; then
+    if [[ $variant == --tp2-c ]]; then
+        recipe=hy41-tp2-mxfp4-short8c
+        bench_chunk=2048
+    elif [[ $variant == --tp2-short ]]; then
         recipe=hy41-tp2-mxfp4-short8
         bench_chunk=2048
     fi
     case "${1:-}" in
         up|build|setup|download|source|prepare|offline|gpu|check|serve|bench) ;;
-        *) echo "Usage: bash sm89-hy4-flash/hy41-tp2[-short].sh {up|build|setup|download|source|prepare|offline|gpu|check|serve|bench} WORK_DIR [BF16_DIR]" >&2; exit 2 ;;
+        *) echo "Usage: bash sm89-hy4-flash/hy41-tp2[-short|-c].sh {up|build|setup|download|source|prepare|offline|gpu|check|serve|bench} WORK_DIR [BF16_DIR]" >&2; exit 2 ;;
     esac
 fi
 action=${1:-help}
