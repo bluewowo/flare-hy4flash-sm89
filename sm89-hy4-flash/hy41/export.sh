@@ -41,13 +41,17 @@ if [[ -d "$WORK_DIR/exporter-overlay/ignition" ]]; then
   export PYTHONPATH="$WORK_DIR/exporter-overlay${PYTHONPATH:+:$PYTHONPATH}"
 fi
 
+chunk=8192
+if [[ $(cat "$WORK_DIR/tensor-parallel") == hy41-tp4-k128-4096-tuned ]]; then
+  chunk=4096
+fi
 if [[ -n "$IGNITION" ]]; then runner=("$IGNITION"); else runner=(python -m hyperflare_recipes.cli); fi
 exec "${runner[@]}" export "$CKPT" \
   --config "$CFG" \
   --repo-id local/hy41-flash-sm89-k128-d4sync \
   --gpus 0,1,2,3 \
   --max-concurrency "8" \
-  --prefill-chunk-size "8192" \
+  --prefill-chunk-size "$chunk" \
   --image-concurrency "1" \
   --autotune-effort "${AUTOTUNE_EFFORT:-default}" \
   --online-mxfp8 \

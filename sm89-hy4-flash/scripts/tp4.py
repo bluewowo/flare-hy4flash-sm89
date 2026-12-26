@@ -141,7 +141,7 @@ def check_index(path, count, files, *, tp=4):
     print(f"Checked {len(wm)} indexed tensors in {len(expected)} files at {path}", flush=True)
 
 
-def verify(work, path, tp=4, *, max_width=3, fixed_tp2=False, short8=False):
+def verify(work, path, tp=4, *, max_width=3, fixed_tp2=False, short8=False, tuned=False):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     from generate_tp4_placement import load_proto_modules
     from optimize_tp4_core import digest, sig_msg
@@ -181,6 +181,9 @@ def verify(work, path, tp=4, *, max_width=3, fixed_tp2=False, short8=False):
     chunks = (128, 256, 512, 1024, 1536, 2048) if short8 else (
         128, 256, 512, *range(1024, 4097 if fixed_tp2 else 8193, 1024)
     )
+    if tuned:
+        require(tp == 4 and max_width == 5, "The tuned TP4 profile needs DFly2.1")
+        chunks = (128, 256, *range(512, 4097, 512))
     required.update(f"prefill{n}" for n in chunks)
     required.update(f"vision{n}" for n in (256, 1024, 4096, 16384))
     for sr in m.ranks:
@@ -191,7 +194,7 @@ def verify(work, path, tp=4, *, max_width=3, fixed_tp2=False, short8=False):
                 deployment.ranks[sr.rank].body_digest == digest(sr.body), "Rank commitment mismatch")
         names = {g.name for g in rank.graphs}
         require(rank.execution.max_active == batches[-1], f"Rank {sr.rank} has max_active={rank.execution.max_active}")
-        if short8:
+        if short8 or tuned:
             require({n for n in names if n.startswith("prefill")} == {f"prefill{n}" for n in chunks},
                     "Unexpected eight-slot prefill catalog")
         require(required <= names, f"Missing graphs {sorted(required - names)}")

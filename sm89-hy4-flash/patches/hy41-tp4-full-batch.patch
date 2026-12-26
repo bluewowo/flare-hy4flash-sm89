@@ -1,0 +1,127 @@
+--- a/helios/src/scheduler/cost.rs
++++ b/helios/src/scheduler/cost.rs
+@@ -564,6 +564,7 @@
+     prefill: Option<PrefillCostModel>,
+     observed_at_ns: u64,
+     last_attempt_ns: u64,
++    attempts: u8,
+ }
+ 
+ #[derive(Default)]
+@@ -779,6 +780,7 @@
+                     },
+                     observed_at_ns: 0,
+                     last_attempt_ns: 0,
++                    attempts: 0,
+                 },
+             ));
+         }
+@@ -1316,6 +1318,14 @@
+         self.entry(key).map(|estimate| estimate.nanos)
+     }
+ 
++    /// Bound initial calibration by committed attempts, including missing timings.
++    pub fn needs_initial_median(&self, key: Key) -> bool {
++        self.entry(key).is_some_and(|estimate| {
++            estimate.attempts < 3 && (1..3).contains(&estimate.replays.ring.len)
++                && estimate.fresh(self.now_ns, self.ttl_ns)
++        })
++    }
++
+     pub fn is_fresh(&self, key: Key) -> bool {
+         self.entry(key).is_some_and(|estimate| estimate.fresh(self.now_ns, self.ttl_ns))
+     }
+@@ -1344,6 +1354,7 @@
+         if let Some(&index) = self.index.get(&key) {
+             let estimate = &mut self.entries[index].1;
+             estimate.last_attempt_ns = self.now_ns;
++            estimate.attempts = estimate.attempts.saturating_add(1);
+         }
+     }
+ 
+--- a/helios/src/scheduler/policy.rs
++++ b/helios/src/scheduler/policy.rs
+@@ -2719,6 +2719,27 @@
+         if self.is_unmeasured_candidate(ordinary) {
+             return self.available_plan(ordinary, &values, age_price, log_scale, PlanOrigin::Discovery);
+         }
++        // One cold replay can price a full cohort out of service until expiry.
++        // Complete the initial median only for a fully occupied, fixed-width
++        // alternative that also serves every lane of the selected cohort.
++        if ordinary.kind == GraphKind::Speculative
++            && self.speculative_fixed_width == Some(ordinary.capacity)
++            && self.policy.decode_age_price == 0.0 && self.policy.delivery_fairness == 0.0
++            && self.submissions.is_empty()
++        {
++            if let Some(&full) = candidates[..ordinary_count].iter()
++                .filter(|c| c.kind == ordinary.kind && c.capacity == ordinary.capacity
++                    && c.batch > ordinary.batch && c.mask.count_ones() as usize == c.batch
++                    && c.mask & ordinary.mask == ordinary.mask
++                    && self.costs.needs_initial_median(c.cost_key()))
++                .max_by_key(|c| c.batch)
++            {
++                if let Some(plan) = self.available_plan(full, &values, age_price, log_scale, PlanOrigin::Discovery) {
++                    eprintln!("initial-median selected={} ns={} full={} ns={}", ordinary.batch, ordinary.duration_ns, full.batch, full.duration_ns);
++                    return Some(plan);
++                }
++            }
++        }
+         if self.refresh_ready() {
+             let mut targets: Vec<_> = self.costs.stale_keys().filter(|key| *key != ordinary.cost_key())
+                 .map(|key| (self.costs.refresh_order(key), key)).collect();
+--- a/helios/src/scheduler/policy_tests.rs
++++ b/helios/src/scheduler/policy_tests.rs
+@@ -12600,3 +12600,53 @@
+         "zero-age concurrent burst must preserve immediate full packed discovery"
+     );
+ }
++
++#[test]
++fn throughput_rechecks_a_full_speculative_cohort_after_one_slow_replay() {
++    for (steady, expected) in [(22, 8), (32, 6)] {
++        let mut s = engine(8, true);
++        s.configure_policy(PolicyConfig::throughput()).unwrap();
++        s.enable_speculation(&[1,2,3]).unwrap();
++        s.fixed_speculative_width(Some(3)).unwrap();
++        let handles: Vec<_> = (1..=8).map(|id| add(&mut s,id,64,4096)).collect();
++        ready(&mut s, &handles);
++        for batch in [1,2,4,6,8] {
++            set_cost(&mut s, GraphKind::Speculative, batch, 3, if batch==8 {28_837_729} else {20_682_900});
++        }
++        for _ in 0..2 {
++            let plan = s.plan().unwrap();
++            assert_eq!(plan.batch_capacity,8);
++            assert_eq!(plan.lanes.len(),8);
++            let fence = Fence(s.submitted.0+1);
++            s.commit(&plan,fence).unwrap();
++            s.advance_to(s.now_ns+steady*MS).unwrap();
++            complete_timed(&mut s,&plan,fence,2,true,gpu_time(steady*MS));
++        }
++        assert_eq!(s.plan().unwrap().batch_capacity,expected);
++    }
++}
++
++#[test]
++fn bounded_full_cohort_discovery_tracks_steady_costs_across_cold_start_jitter() {
++    for seed in (0u64..16).chain(10000..10064) {
++        for fast in [false,true] {
++            let mut s = engine(8,true);
++            s.configure_policy(PolicyConfig::throughput()).unwrap();
++            s.enable_speculation(&[1,2,3]).unwrap();
++            s.fixed_speculative_width(Some(3)).unwrap();
++            let handles: Vec<_> = (1..=8).map(|id| add(&mut s,id,64,4096)).collect();
++            ready(&mut s, &handles);
++            for batch in [1,2,4,6,8] {
++                let nanos = if batch == 8 { (29 + seed % 9)*MS } else {20*MS};
++                set_cost(&mut s, GraphKind::Speculative, batch, 3, nanos);
++            }
++            for i in 0..2 {
++                let nanos = (if fast {21} else {31})*MS + (seed*7919 + i*1543)%MS;
++                let plan=measured_step(&mut s,nanos,2);
++                assert_eq!(plan.batch_capacity,8);
++                assert_eq!(plan.lanes.len(),8);
++            }
++            assert_eq!(s.plan().unwrap().batch_capacity,if fast {8} else {6});
++        }
++    }
++}

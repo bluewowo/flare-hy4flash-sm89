@@ -105,3 +105,46 @@ def test_tp2_mxfp4_reconstruction(monkeypatch):
     for name, t in tensors.items():
         assert list(t.shape) == signature(1, 3)[name][1]
         assert t.dtype == (torch.float8_e8m0fnu if name.endswith("_scale") else torch.uint8)
+
+
+@pytest.mark.parametrize(
+    "script,marker",
+    [
+        ("hy41.sh", "hy41-tp4-k128-4096-tuned"),
+        ("hy41-tp4-tuned.sh", "hy41-tp4-k128-8192"),
+        ("hy41-tp4-tuned.sh", "hy41-tp2-mxfp4-short8"),
+        ("hy41-tp2-short.sh", "hy41-tp4-k128-4096-tuned"),
+    ],
+)
+def test_tp4_tuned_keeps_engines_separate(tmp_path, script, marker):
+    work = tmp_path / "work"
+    work.mkdir(mode=0o700)
+    path = work / "tensor-parallel"
+    path.write_text(marker)
+    for action in ("setup", "check", "serve"):
+        attempt = launch(script, action, work)
+        assert attempt.returncode and "Wrong recipe" in attempt.stderr
+        assert path.read_text() == marker
+        assert not (work / "bin").exists()
+
+
+@pytest.mark.parametrize(
+    "marker,chunk",
+    [("hy41-tp4-k128-4096-tuned", "4096"), ("hy41-tp4-k128-8192", "8192")],
+)
+def test_tp4_export_profile(tmp_path, monkeypatch, marker, chunk):
+    (tmp_path / "tensor-parallel").write_text(marker + "\n")
+    monkeypatch.setenv("WORK_DIR", str(tmp_path))
+    monkeypatch.setenv("CKPT", str(tmp_path / "checkpoint"))
+    monkeypatch.setenv("IGNITION", "/bin/echo")
+    result = launch("hy41/export.sh", "--speculative-token-capacity", "48")
+    assert result.returncode == 0, result.stderr
+    args = result.stdout.split()
+    for option, value in [
+        ("--prefill-chunk-size", chunk),
+        ("--max-concurrency", "8"),
+        ("--image-concurrency", "1"),
+        ("--mtp-draft-tokens", "4"),
+        ("--speculative-token-capacity", "48"),
+    ]:
+        assert args.count(option) == 1 and args[args.index(option) + 1] == value

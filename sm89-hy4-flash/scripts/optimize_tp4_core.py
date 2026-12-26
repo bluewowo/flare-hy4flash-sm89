@@ -168,7 +168,7 @@ def compile_persistent_dsa_cubin(flashinfer_root: Path, device: int = 0) -> tupl
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-def find_unreferenced_scratch_pool(rank, nodes):
+def find_unreferenced_scratch_pool(rank, nodes, *, exclude=()):
     """Find a fixed Device allocation (>= 1 MiB, not weights) completely unreferenced in speculative1x3."""
     referenced_addrs: list[int] = []
     for n in nodes:
@@ -180,6 +180,8 @@ def find_unreferenced_scratch_pool(rank, nodes):
 
     candidates = []
     for al in rank.allocations:
+        if al.name in exclude:
+            continue
         if al.memory != 0 or al.HasField("sizing") or not al.HasField("address"):
             continue
         if al.nbytes < (1 << 20) or al.nbytes > (4 << 30):

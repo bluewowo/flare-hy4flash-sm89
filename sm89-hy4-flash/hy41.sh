@@ -10,7 +10,11 @@ devices=0,1,2,3
 fmt=k128
 options=()
 bench_chunk=8192
-if [[ ${1:-} == --tp2 || ${1:-} == --tp2-short ]]; then
+if [[ ${1:-} == --tp4-tuned ]]; then
+    recipe=hy41-tp4-k128-4096-tuned
+    bench_chunk=4096
+    shift
+elif [[ ${1:-} == --tp2 || ${1:-} == --tp2-short ]]; then
     variant=$1
     shift
     tp=2

@@ -73,7 +73,9 @@ if [[ ! -d runtime ]]; then
     tree=$(mktemp -d "$work/runtime.XXXXXXXX")
     git -C "$root" archive HEAD | tar xf - -C "$tree"
     (cd "$tree" && git apply "$pack/patches/helios-tp4-reuse-and-rank-placement.patch")
-    if [[ ${1:-} == hy41-tp2-mxfp4-4096 ]]; then
+    if [[ ${1:-} == hy41-tp4-k128-4096-tuned ]]; then
+        (cd "$tree" && git apply "$pack/patches/hy41-tp4-full-batch.patch")
+    elif [[ ${1:-} == hy41-tp2-mxfp4-4096 ]]; then
         (cd "$tree" && git apply "$pack/patches/helios-hy41-tp2.patch")
     elif [[ ${1:-} == hy41-tp2-mxfp4-short8 ]]; then
         # The eight-slot profile keeps all six prefill capacities resident.

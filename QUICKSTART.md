@@ -2,6 +2,17 @@
 
 [返回首页](README.md) · [Hy4.1 双卡 MXFP4](sm89-hy4-flash/docs/HY41_TP2.md) · [实现和测试](sm89-hy4-flash/docs/HY41_TP4.md) · [Hy4 四卡](QUICKSTART.hy4.md) · [Hy4 双卡](sm89-hy4-flash/docs/PART1_TP2_MXFP4.md)
 
+## 选择版本
+
+本页命令使用 **4096 分块优化版**，四卡实测共享 610,560 token。两档都是 8 路文本、1 路视觉，分块在导出时固定。不同机器按 `/v1/models` 实际返回的容量分配请求预算。
+
+| 配方 | 全程使用的入口 | 独立工作区示例 |
+| --- | --- | --- |
+| 4096 优化版 | [hy41-tp4-tuned.sh](sm89-hy4-flash/hy41-tp4-tuned.sh) | `$HOME/hy41-tp4-tuned` |
+| 8192 原版 | [hy41.sh](sm89-hy4-flash/hy41.sh) | `$HOME/hy41-tp4` |
+
+已有 8192 工作区可继续用原入口。切换版本时可以复用官方 BF16 目录，请在新工作区重新构建，勿改写 `tensor-parallel` 标记。两个入口的子命令相同，包括更新引擎时的 `setup`。4096 版自动应用满批调度补丁，并在导出后进行图变换和 BF16 逐位校验。若工具链产生未识别的归约内核，构建会停止。保留日志和原始核心，按[适配条件](sm89-hy4-flash/docs/HY41_TP4.md#4096-优化版)排查。
+
 ## 准备主机
 
 在 Linux x86-64 上使用四张 SM89 RTX 4090 48 GB。每张 GPU 报告的物理显存至少 47 GiB。导出前清空计算进程，确保每卡空闲至少 46 GiB，12 个有向 CUDA P2P 连接全部可用。24 GB 版不适用。导出时禁止其他任务抢占这些卡。
@@ -50,14 +61,14 @@ git clone https://github.com/bluewowo/flare-hy4flash-sm89.git
 cd flare-hy4flash-sm89
 git rev-parse HEAD
 export CUDA_VISIBLE_DEVICES=0,1,2,3
-W="$HOME/hy41-tp4"
-bash sm89-hy4-flash/hy41.sh up "$W"
+W="$HOME/hy41-tp4-tuned"
+bash sm89-hy4-flash/hy41-tp4-tuned.sh up "$W"
 ```
 
-首次运行脚本创建权限为 0700 的工作目录和相邻的 `$HOME/hy41-tp4.bf16` 下载目录。脚本按固定修订获取 [Tencent-Hunyuan/Hy4.1-flash](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash)，复用大小一致的文件。已有完整目录时用以下命令替换上面的最后一条。这样不会往源目录下载文件。
+首次运行脚本创建权限为 0700 的工作目录和相邻的 `$HOME/hy41-tp4-tuned.bf16` 下载目录。脚本按固定修订获取 [Tencent-Hunyuan/Hy4.1-flash](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash)，复用大小一致的文件。已有完整目录时用以下命令替换上面的最后一条。这样不会往源目录下载文件。
 
 ```bash
-bash sm89-hy4-flash/hy41.sh up "$W" /models/Hy4.1-flash
+bash sm89-hy4-flash/hy41-tp4-tuned.sh up "$W" /models/Hy4.1-flash
 ```
 
 `up` 自动完成构建和前台服务。只生成核心时将 `up` 换成 `build`。首次构建时间取决于网络、CPU、磁盘和编译缓存。编译前向时可能数十分钟不刷新日志。检查进程 CPU 时间、缓存目录增长、显存和磁盘后再判断是否卡住。
@@ -68,8 +79,8 @@ bash sm89-hy4-flash/hy41.sh up "$W" /models/Hy4.1-flash
 
 ```bash
 set -euo pipefail
-H=sm89-hy4-flash/hy41.sh
-W="$HOME/hy41-tp4"
+H=sm89-hy4-flash/hy41-tp4-tuned.sh
+W="$HOME/hy41-tp4-tuned"
 S="$W.bf16"
 export CUDA_VISIBLE_DEVICES=0,1,2,3
 bash "$H" setup "$W"
@@ -94,15 +105,15 @@ bash "$H" serve "$W"
 | offline | 检查 liburing、检查点分片及形状。CPU 验证第 36 层四个 rank 的 512 个专家切片和 DFly2.1 校正逻辑。 |
 | build | 四卡编译、捕获、优化后重新签名。入口为 `cores/optimized/model.safetensors`，保留整个配套目录。 |
 | check 与 audit | 校验本地公钥、六份签名、四卡、八路、验证宽度 1 至 5、放置文件。audit 另列出实际预填充内核。 |
-| serve | 启动本机 Flare。`/v1/models` 应报告 `Hy4-Flash`、`max_concurrency=8` 和 `prefill_chunk_size=8192`。 |
+| serve | 启动本机 Flare。`/v1/models` 应报告 `Hy4-Flash`、`max_concurrency=8` 和 `prefill_chunk_size=4096`。原版为 8192。 |
 
 ## 验收服务
 
 调度、工具、图片和检索需要单独验证。在另一个终端进入仓库根目录，保持同样的端口设置。先用[聊天示例](README.md#发送第一条请求)确认基本输出。压测时停止其他客户端。
 
 ```bash
-W="$HOME/hy41-tp4"
-H=sm89-hy4-flash/hy41.sh
+W="$HOME/hy41-tp4-tuned"
+H=sm89-hy4-flash/hy41-tp4-tuned.sh
 curl -fsS http://127.0.0.1:8075/v1/models
 bash "$H" bench "$W"
 bash "$H" mixed "$W"
@@ -129,7 +140,7 @@ bash "$H" long "$W"
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0,1,2,3
-bash sm89-hy4-flash/hy41.sh serve "$HOME/hy41-tp4"
+bash sm89-hy4-flash/hy41-tp4-tuned.sh serve "$HOME/hy41-tp4-tuned"
 ```
 
 默认只监听回环地址。需要局域网访问时可在受控网络上设置 `FLARE_HOST` 和 `FLARE_PORT`，例如将监听地址改成本机内网地址。若希望从同机运行测试，请保留回环地址可达。跨机器或不可信网络访问时应在服务前配置认证与访问控制。
@@ -145,8 +156,8 @@ bash sm89-hy4-flash/hy41.sh serve "$HOME/hy41-tp4"
 ```bash
 set -eu
 git pull --ff-only
-W="$HOME/hy41-tp4"
-ENTRY=sm89-hy4-flash/hy41.sh
+W="$HOME/hy41-tp4-tuned"
+ENTRY=sm89-hy4-flash/hy41-tp4-tuned.sh
 bash "$ENTRY" check "$W"
 backup=$(mktemp -d "$W/engine-backup.XXXXXXXX")
 echo "$backup"

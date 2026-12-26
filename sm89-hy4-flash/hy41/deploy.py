@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
 from tp4 import CONFIG, KEY, PROFILE, SCRIPTS, preflight, require, run, short_profile
 from tp4 import verify as verify_tp4
@@ -20,7 +21,11 @@ SHORT8 = FP4 and short_profile(Path(os.environ["WORK_DIR"]))
 def verify(work, path):
     if FP4:
         return verify_tp4(work, path, tp=2, fixed_tp2=True, short8=SHORT8)
-    return verify_tp4(work, path, max_width=5)
+    return verify_tp4(work, path, max_width=5, tuned=is_tuned(work))
+
+
+def is_tuned(work):
+    return not FP4 and (work / "tensor-parallel").read_text().strip() == "hy41-tp4-k128-4096-tuned"
 
 
 def build(work):
@@ -63,6 +68,15 @@ def build(work):
                 work / "src/flashinfer",
             )
             verify(work, target / "model.safetensors")
+            if is_tuned(work):
+                # Compile and verify both passes before making the core visible to serve.
+                tuned = Path(tmp) / "tuned"
+                subprocess.run(
+                    [sys.executable, HERE / "tp4/build.py", work, target, tuned],
+                    cwd=tmp,
+                    check=True,
+                )
+                target = tuned
             target.rename(out)
     verify(work, out / "model.safetensors")
     placement.with_suffix(".tmp").write_text(json.dumps(expected_rules(out / "model.safetensors"), indent=2))
