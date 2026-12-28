@@ -214,10 +214,11 @@ def test_compact_workspace_keeps_short_export_and_separate_runtime(tmp_path):
     work = tmp_path / "private"
     work.mkdir(mode=0o700)
     marker = work / "tensor-parallel"
-    for tag, entry in (("short8", "hy41-tp2-c.sh"), ("short8c", "hy41-tp2-short.sh")):
+    for tag, entry in (("short8", "hy41-tp2-c.sh"), ("short8c", "hy41-tp2-short.sh"),
+                       ("short8d", "hy41-tp2-c.sh"), ("short8c", "hy41-tp2-d.sh")):
         marker.write_text("hy41-tp2-mxfp4-" + tag)
         assert tp4.short_profile(work)
-        assert tp4.compact_profile(work) == (tag == "short8c")
+        assert tp4.compact_profile(work) == (tag in {"short8c", "short8d"})
         result = subprocess.run(["bash", KIT / entry, "setup", work], capture_output=True)
         assert result.returncode == 1 and b"Wrong recipe" in result.stderr
         assert marker.read_text() == "hy41-tp2-mxfp4-" + tag

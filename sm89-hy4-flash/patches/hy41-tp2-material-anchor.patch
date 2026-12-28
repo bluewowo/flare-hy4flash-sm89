@@ -1,0 +1,309 @@
+--- a/helios/src/scheduler/checkpoints.rs
++++ b/helios/src/scheduler/checkpoints.rs
+@@ -151,7 +151,46 @@
+ }
+ 
+ impl LiveRequest {
++    fn plain_material(&self) -> bool {
++        self.material_only
++            && self.prompt_tokens >= 32768
++            && !self.grammar_constrained && !self.prompt_logprobs
++            && self.inbound_reused_tokens == 0 && self.image_slot.is_none()
++            && self.prefill_spans.is_empty() && self.conditioned_windows.is_empty()
++            && self.conditioned_inputs_ready && self.conditioned_features.as_ref().is_none_or(Vec::is_empty)
++    }
++
++    pub(super) fn material_cut(&self) -> Option<usize> {
++        if !self.plain_material() || self.preserve_message_anchor {
++            return None;
++        }
++        // The smallest retained graph covers 128 tokens. Keep a suffix of
++        // 64..191 tokens without adding another graph or allocating a new KV pool.
++        let cut = (self.prompt_tokens - 64) / 128 * 128;
++        if self.message_boundaries.iter().any(|&end| end >= cut && end + 128 <= self.prompt_tokens) {
++            return None;
++        }
++        self.checkpoint_endpoint_eligible(cut).then_some(cut)
++    }
++
++    pub(super) fn short_material_tail(&self) -> bool {
++        self.material_cut().is_some() && self.prefix.is_some()
++            && self.admission_reused_tokens >= 32256
++            && self.prompt_tokens.saturating_sub(self.admission_reused_tokens as usize) <= 512
++    }
++
++    pub(super) fn material_snapshot_ready(&self) -> bool {
++        self.short_material_tail() || (self.prefix.is_some()
++            && self.material_cut().is_some_and(|cut| self.prefix_tokens >= cut as u64))
++    }
++
+     pub(super) fn checkpoint_anchor(&self) -> usize {
++        if self.short_material_tail() {
++            return self.admission_reused_tokens as usize;
++        }
++        if let Some(cut) = self.material_cut() {
++            return cut;
++        }
+         self.message_boundaries
+             .iter()
+             .rev()
+@@ -697,6 +736,11 @@
+         tests::SELECTIONS.set(tests::SELECTIONS.get() + 1);
+         let mut accounting = request.checkpoints.clone();
+         let start = Self::prefill_cursor(request);
++        if request.short_material_tail() {
++            accounting.cuts.clear();
++            accounting.reserved_ns = 0;
++            return (accounting, false, false);
++        }
+         if accounting
+             .cuts
+             .iter()
+@@ -802,7 +846,15 @@
+                 copy_ns: 0,
+             });
+         }
+-        if fraction == 0.0 {
++        // Only offer the exact prompt endpoint if enough writable pages
++        // remain for two sets of active-lane snapshots. Quotes and copy
++        // budgets still apply. Protect the reusable anchor first.
++        let material_anchor = request.material_cut() == Some(anchor);
++        if fraction == 0.0 || (material_anchor && {
++            let pages = self.snapshot_pages.iter().map(|r| r.len()).max().unwrap_or(0);
++            let reserve = pages.saturating_mul(self.limits.max_active as usize).saturating_mul(2);
++            self.free_page_count() <= reserve
++        }) {
+             return (accounting, false, false);
+         }
+         let Some(prefill) = accounting.initial_prefill_ns else {
+@@ -825,9 +877,12 @@
+         if start < request.prompt_tokens && request.prompt_tokens != anchor {
+             candidates.push((request.prompt_tokens, RetentionRole::Endpoint));
+         }
++        if material_anchor {
++            candidates.retain(|(_, role)| *role == RetentionRole::Endpoint);
++        }
+         // Price one optional suffix cut for long plain text, including templates
+         // where the last message boundary precedes the long material.
+-        if !request.prompt_logprobs
++        if !material_anchor && !request.prompt_logprobs
+             && !request.message_boundaries.is_empty()
+             && request.image_slot.is_none()
+             && request.conditioned_windows.is_empty()
+@@ -1290,7 +1345,7 @@
+         if self.limits.snapshots == 0 {
+             return Ok(None);
+         }
+-        if request.deferred_prefill {
++        if request.deferred_prefill || request.material_snapshot_ready() {
+             return Ok(None);
+         }
+         let (mut accounting, _, _) = self.checkpoint_selection(request);
+@@ -4484,6 +4539,79 @@
+     }
+ 
+     #[test]
++    fn plain_material_reservation_is_revocable_and_cancel_safe() {
++        let template = super::super::tests::scheduler(2, 128, 16);
++        let mut scheduler = RequestScheduler::new(
++            [11; 32],
++            SchedulerLimits {
++                request_slots: 4,
++                max_active: 4,
++                max_sequence_tokens: 65_536,
++                prefill_chunk_size: 16_384,
++                pages: 4096,
++                snapshots: 16,
++            },
++            template.capabilities.clone(),
++        )
++        .unwrap();
++        let caps = [128usize, 512, 1024, 2048, 4096, 8192, 16_384];
++        scheduler.prefill_graphs(&caps).unwrap();
++        let mut graphs = super::super::tests::duration_graphs(4);
++        graphs.retain(|g| g.kind != GraphKind::Prefill || caps.contains(&g.token_capacity));
++        for cap in [16_384usize] {
++            graphs.push(crate::execution::GraphDescriptor {
++                tuned_bindings: vec![],
++                confidence_width: 0,
++                draft_tokens: 0,
++                packed_token_capacity: 0,
++                name: format!("prefill{cap}"),
++                kind: GraphKind::Prefill,
++                sampling_mode: crate::execution::SamplingMode::General,
++                handle: 1,
++                batch_capacity: 1,
++                token_capacity: cap,
++                prefill_capacity: 0,
++                estimated_duration_ns: 0,
++                input_bindings: vec![],
++            });
++        }
++        scheduler.measured_graph_durations(&graphs).unwrap();
++        measure(&mut scheduler, GraphKind::Prefill, 128, 18_000_000);
++        measure(&mut scheduler, GraphKind::Prefill, 512, 29_000_000);
++        measure(&mut scheduler, GraphKind::Prefill, 1024, 39_000_000);
++        measure(&mut scheduler, GraphKind::Prefill, 2048, 52_000_000);
++        measure(&mut scheduler, GraphKind::Prefill, 4096, 83_000_000);
++        measure(&mut scheduler, GraphKind::Prefill, 8192, 135_000_000);
++        measure(&mut scheduler, GraphKind::Prefill, 16_384, 225_000_000);
++        measure(&mut scheduler, GraphKind::Snapshot, 1, 4_500_000);
++        // Default checkpoint_extra_work_fraction is 0.05.
++        assert_eq!(scheduler.policy.checkpoint_extra_work_fraction, 0.05);
++
++
++        let mut spec = super::super::tests::spec(45_123, 8);
++        spec.message_boundaries = vec![14, 45_117];
++        let free = scheduler.free_snapshots.len();
++        let handle = scheduler.admit(spec.clone()).unwrap();
++        assert_eq!(scheduler.request(handle).unwrap().material_cut(), None);
++        scheduler.mark_material_request(handle).unwrap();
++        assert_eq!(scheduler.request(handle).unwrap().material_cut(), Some(45_056));
++        assert_eq!(scheduler.free_snapshots.len() + 1, free);
++        assert!(scheduler.revoke_unused_anchor_guards());
++        assert_eq!(scheduler.free_snapshots.len(), free);
++        scheduler.cancel(handle).unwrap();
++        let handle = scheduler.admit(spec.clone()).unwrap();
++        scheduler.mark_material_request(handle).unwrap();
++        scheduler.cancel(handle).unwrap();
++        assert_eq!(scheduler.free_snapshots.len(), free);
++        spec.preserve_message_anchor = true;
++        let handle = scheduler.admit(spec).unwrap();
++        scheduler.mark_material_request(handle).unwrap();
++        assert_eq!(scheduler.request(handle).unwrap().material_cut(), None);
++        assert_eq!(scheduler.free_snapshots.len(), free);
++        scheduler.cancel(handle).unwrap();
++    }
++
++    #[test]
+     fn default_fraction_budgets_interior_anchor_splits_and_preserves_prefix_and_terminal_capture() {
+         // SM120-like prefill catalog: fixed weight-read floor makes splitting a 453-token
+         // turn at raw_anchor=450 add 18 ms (+62%), while splitting a 32K cold prompt at
+--- a/helios/src/scheduler.rs
++++ b/helios/src/scheduler.rs
+@@ -231,6 +231,7 @@
+     pub prompt_tokens: usize,
+     pub grammar_constrained: bool,
+     pub preserve_message_anchor: bool,
++    material_only: bool,
+     pub error_code: Option<i64>,
+     prompt_logprobs: bool,
+     execution_limit: u64,
+@@ -1488,6 +1489,23 @@
+             .filter(|request| request.handle == handle)
+             .ok_or_else(|| "stale or retired request handle".into())
+     }
++    pub(crate) fn mark_material_request(&mut self, handle: RequestHandle) -> Result<()> {
++        self.request_mut(handle)?.material_only = true;
++        // Reserve a free physical snapshot before the next admission fragments
++        // the shared pool. The existing guard is revocable on page demand.
++        let request = self.request(handle)?;
++        if let Some(cut) = request.material_cut()
++            && request.anchor_guard.is_none()
++            && matches!(request.phase, RequestPhase::Initialize | RequestPhase::Restore | RequestPhase::Prefill)
++            && cut as u64 > request.admission_reused_tokens
++            && self.request_anchor_endpoint(request) == Some(cut)
++            && let Some(id) = self.reserve_snapshot(self.decode_growth_pages())
++        {
++            self.request_mut(handle)?.anchor_guard = Some(id);
++        }
++        Ok(())
++    }
++
+     fn request_mut(&mut self, handle: RequestHandle) -> Result<&mut LiveRequest> {
+         let request = self
+             .slots
+@@ -1708,7 +1726,8 @@
+         let request = self.request_mut(handle)?;
+         request.preempted = preempted;
+         request.phase = RequestPhase::Finishing;
+-        if request.consumed_tokens <= request.prefix_tokens
++        if (!preempted && request.material_snapshot_ready())
++            || request.consumed_tokens <= request.prefix_tokens
+             || request.error_code.is_some()
+             || request.deferred_prefill
+         {
+@@ -2052,6 +2071,7 @@
+             prompt_tokens: spec.prompt.len(),
+             grammar_constrained: spec.grammar_constrained,
+             preserve_message_anchor: spec.preserve_message_anchor,
++            material_only: false,
+             prompt_logprobs: spec.prompt_logprobs,
+             execution_limit: execution_limit as u64,
+             error_code: None,
+--- a/helios/src/server/request.rs
++++ b/helios/src/server/request.rs
+@@ -234,6 +234,14 @@
+     let object = &object;
+     let structured = opts.constraint.is_some();
+     let (normalized, raw, options) = template_inputs(frontend, request, index)?;
++    // Preserve normal checkpoint selection for tools, continuation and scored prompts.
++    let first_is_system = normalized.first()
++        .is_some_and(|m| matches!(m.get("role").and_then(|v| v.as_str()), Some("system" | "developer")));
++    let material_only = raw.is_none() && previous_prefix.is_none()
++        && request.tools.is_empty() && !structured
++        && normalized.len() == 1 + usize::from(first_is_system)
++        && normalized.last().is_some_and(|m| m["role"] == "user")
++        && opts.logprobs.is_none() && opts.prompt_logprobs.is_none();
+     let (rendered, echo, prefix) = if let Some(raw) = raw {
+         let (mut token_ids, echo, decoded_text) = match raw {
+             RawPrompt::Text(text) => (frontend.encode(text, true)?, text.clone(), None),
+@@ -543,6 +551,7 @@
+                 .map_or_else(Vec::new, |options| options.ids.clone()),
+             prompt_logprobs: opts.prompt_logprobs.is_some(),
+             preserve_message_anchor,
++            material_only,
+         },
+         output,
+         rendered_prompt: rendered.text,
+--- a/helios/src/server/runtime/phase_tests.rs
++++ b/helios/src/server/runtime/phase_tests.rs
+@@ -214,6 +214,7 @@
+             logprobs: false,
+             logprob_token_ids: vec![],
+             prompt_logprobs: false,
++            material_only: false,
+             preserve_message_anchor: false,
+             ignore_eos: false,
+             grammar: None,
+--- a/helios/src/server/runtime/prompt_tests.rs
++++ b/helios/src/server/runtime/prompt_tests.rs
+@@ -53,6 +53,7 @@
+                         }, core_parameters: Default::default(), max_new_tokens: budget, reasoning_cut: None, stop_sequences: vec![], stop_strings: vec![],
+                         grammar: None, grammar_reasoning: None, tml_guard: None, ignore_eos: false, logprobs: false,
+                         logprob_token_ids: vec![], prompt_logprobs: scored,
++                        material_only: false,
+                         preserve_message_anchor: false,
+                     };
+                     runtime.metrics().scheduler_trace.drain(&mut samples);
+--- a/helios/src/server/runtime.rs
++++ b/helios/src/server/runtime.rs
+@@ -52,6 +52,7 @@
+     /// Retain the last eligible interior message boundary as the conversation anchor
+     /// under nonzero `checkpoint_extra_work_fraction`.
+     pub preserve_message_anchor: bool,
++    pub(crate) material_only: bool,
+ }
+ 
+ #[derive(Clone)]
+@@ -2170,6 +2171,12 @@
+                     incoming.fail(error);
+                 }
+                 continue;
++            }
++            if incoming.prompt.material_only && parked.is_none()
++                && incoming.prompt.grammar.is_none() && incoming.prompt.conditioned_inputs.is_empty()
++                && incoming.prompt.conditioning.is_empty()
++            {
++                self.scheduler.mark_material_request(handle)?;
+             }
+             let initial_prompt_tokens = parked
+                 .as_ref()
+@@ -4992,6 +4999,7 @@
+                 grammar: None,
+                 grammar_reasoning: None,
+                 tml_guard: None,
++                material_only: false,
+                 preserve_message_anchor: false,
+             },
+             events,

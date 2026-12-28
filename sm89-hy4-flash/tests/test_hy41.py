@@ -114,6 +114,8 @@ def test_tp2_mxfp4_reconstruction(monkeypatch):
         ("hy41-tp4-tuned.sh", "hy41-tp4-k128-8192"),
         ("hy41-tp4-tuned.sh", "hy41-tp2-mxfp4-short8"),
         ("hy41-tp2-short.sh", "hy41-tp4-k128-4096-tuned"),
+        ("hy41-tp2-d.sh", "hy41-tp2-mxfp4-short8c"),
+        ("hy41-tp2-c.sh", "hy41-tp2-mxfp4-short8d"),
     ],
 )
 def test_tp4_tuned_keeps_engines_separate(tmp_path, script, marker):
