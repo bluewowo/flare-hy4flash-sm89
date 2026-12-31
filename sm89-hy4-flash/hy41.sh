@@ -36,9 +36,15 @@ elif [[ ${1:-} == --tp2 || ${1:-} == --tp2-short || ${1:-} == --tp2-c || ${1:-} 
         recipe=hy41-tp2-mxfp4-short8
         bench_chunk=2048
     fi
+    usage() {
+        echo "Usage: bash sm89-hy4-flash/hy41${variant#-}.sh {up|build|setup|download|source|prepare|offline|gpu|check|serve|bench} WORK_DIR [BF16_DIR]"
+        echo "TP2 profile: $recipe, prefill block: $bench_chunk tokens"
+    }
     case "${1:-}" in
-        up|build|setup|download|source|prepare|offline|gpu|check|serve|bench) ;;
-        *) echo "Usage: bash sm89-hy4-flash/hy41-tp2[-short|-c|-d].sh {up|build|setup|download|source|prepare|offline|gpu|check|serve|bench} WORK_DIR [BF16_DIR]" >&2; exit 2 ;;
+        --help|-h|help) usage; exit 0 ;;
+        up|build|setup|download|source|prepare|offline|gpu|check|serve|bench)
+            [[ -n ${2:-} ]] || { usage >&2; exit 2; } ;;
+        *) usage >&2; exit 2 ;;
     esac
 fi
 action=${1:-help}

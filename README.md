@@ -41,6 +41,7 @@ ENTRY=sm89-hy4-flash/hy41-tp2-w12.sh
 bash "$ENTRY" up "$W"
 ```
 
+- **核对入口与补丁**　运行 `bash sm89-hy4-flash/hy41-tp2-w12.sh --help` 查看双卡配方和分块。下载权重前可以[单独校验 W12 运行时源码](sm89-hy4-flash/docs/HY41_TP2.md#运行时源码预检)，无需 GPU。
 - **已有完整 BF16 目录**　把最后一行换成 `bash "$ENTRY" up "$W" /models/Hy4.1-flash`。默认从 ModelScope 获取固定快照。导出前仍需转换为 MXFP4。
 - **重启与验收**　用同一工作区执行 `bash "$ENTRY" check "$W"` 和 `bash "$ENTRY" serve "$W"`。另开终端按[验收步骤](sm89-hy4-flash/docs/HY41_TP2.md#验收与故障定位)复测。
 - **已有 D 版**　保留[原入口](sm89-hy4-flash/hy41-tp2-d.sh)和工作区。W12-v3 需要重新导出 4096 图，不能只换二进制。两版可以共用完整 BF16 源目录。

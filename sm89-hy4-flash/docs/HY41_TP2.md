@@ -25,6 +25,20 @@ W12-v3 要求每卡显存足以满足固定的 KV 预算。窗口由所有请求
 - 主机内存建议至少 256 GiB，最低容量未验证。Engram 表约 61 GiB，前缀缓存预算 64G，另有图像、词嵌入、草稿和构建开销。活跃 KV 在显存，64G 前缀缓存用于复用已有输入。
 - 仅共享不可变的 Hy4.1 BF16 源目录。不要使用 Hy4 FP8、Hy4.1 INT4、GGUF、TP4 K128 检查点或其他人的签名文件。
 
+## 运行时源码预检
+
+已克隆仓库后，在仓库根目录用 Bash 和 Git 执行。第一条命令应列出 `hy41-tp2-w12.sh`、`hy41-tp2-mxfp4-w12v3` 和 4096。换用 D 版入口会显示 2048。其余命令仅验证 W12-v3 的服务端源码，需要访问上游，不读取权重、私钥或生产工作区。
+
+```bash
+bash sm89-hy4-flash/hy41-tp2-w12.sh --help
+probe=$(mktemp -d)
+bash sm89-hy4-flash/scripts/prepare_runtime.sh "$probe/runtime" &&
+  bash sm89-hy4-flash/scripts/prepare_runtime.sh "$probe/runtime" &&
+  git -C "$probe/runtime" write-tree
+```
+
+两次执行依次验证空目录和同目录复用。结果应与[准备脚本](../scripts/prepare_runtime.sh)的 `expected` 相同。每次都从固定上游提交在临时 Git 索引中应用仓库内的 `runtime-0711.patch`。缺件、错误补丁、非预期源码树或未暂存的源码改动会使校验停止。先核对配方提交与补丁，保留原目录，换新的临时目录再试。预检不编译模型。验证后可移除本次新建的临时目录。
+
 ## 准备双卡主机
 
 以下命令适用于 Ubuntu 24.04。先安装 NVIDIA 驱动、完整 CUDA Toolkit 和 rustup。将 `CUDA_HOME` 改为本机的 Toolkit 目录。安装依赖时需要访问 GitHub、PyPI、PyTorch 和 Rust 依赖源，自动下载模型还需访问 ModelScope。
@@ -220,7 +234,7 @@ bash "$ENTRY" serve "$W"
 
 ## 仅升级双卡引擎
 
-适用于已有 Hy4.1 TP2 MXFP4 核心、保持配方不变且需要重编运行时的部署。先正常停止服务和自动重启程序。只更新 Git 仓库会继续复用工作目录里的二进制。确认原密钥对可用后，在仓库根目录执行以下命令，保留核心、配置、密钥和放置表。以下示例使用 W12-v3。其他配方请先把 `W` 和 `ENTRY` 换成[首次部署](#首次部署)中对应的组合。
+适用于已有 Hy4.1 TP2 MXFP4 核心、保持配方不变且需要重编运行时的部署。先正常停止服务和自动重启程序。只拉取仓库或执行 `serve` 不会编译。W12-v3 的 `setup`、`build` 和 `up` 会调用 Cargo 做增量构建，成功后将产物装入工作区，即使原来的 `bin/flare` 已存在。要保留回退能力，请先完成下方备份。确认原密钥对可用后，在仓库根目录执行以下命令，保留核心、配置、密钥和放置表。以下示例使用 W12-v3。其他配方请先把 `W` 和 `ENTRY` 换成[首次部署](#首次部署)中对应的组合。
 
 ```bash
 set -eu

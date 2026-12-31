@@ -32,5 +32,24 @@ jobs:
         run: |
           for script in sm89-hy4-flash/{,scripts/}*.sh; do bash -n "$script"; done
           git apply --check sm89-hy4-flash/patches/helios-tp4-reuse-and-rank-placement.patch
+      - name: Verify the pinned Flare source from an empty and a populated directory
+        working-directory: sm89-hy4-flash
+        shell: bash
+        run: |
+          scratch=$(mktemp -d)
+          scripts/prepare_runtime.sh "$scratch/runtime"
+          scripts/prepare_runtime.sh "$scratch/runtime"
+          mkdir -p "$scratch/copy"/{scripts,patches}
+          cp scripts/prepare_runtime.sh "$scratch/copy/scripts/"
+          for fault in missing invalid; do
+            if [[ $fault == invalid ]]; then
+              echo invalid > "$scratch/copy/patches/runtime-0711.patch"
+            fi
+            if "$scratch/copy/scripts/prepare_runtime.sh" "$scratch/runtime"; then
+              echo "Accepted $fault runtime patch" >&2
+              exit 1
+            fi
+          done
+          scripts/prepare_runtime.sh "$scratch/runtime"
       - name: Test TP2 and TP4 without weights or GPUs
         run: python -m pytest -q sm89-hy4-flash/tests -rs

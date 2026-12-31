@@ -16,6 +16,24 @@ def launch(script, *args):
     return subprocess.run(["bash", ROOT / script, *args], capture_output=True, text=True, timeout=8)
 
 
+@pytest.mark.parametrize("suffix,chunk", [("", 4096), ("-short", 2048), ("-c", 2048),
+                                          ("-d", 2048), ("-w12", 4096)])
+def test_tp2_help_matches_entry(suffix, chunk):
+    name = f"hy41-tp2{suffix}.sh"
+    help_text = launch(name, "--help")
+    assert help_text.returncode == 0
+    assert name in help_text.stdout and str(chunk) in help_text.stdout
+    for args in ((), ("setup",), ("invalid",)):
+        error = launch(name, *args)
+        assert error.returncode == 2 and name in error.stderr
+
+
+def test_w12_runtime_patch_is_packaged():
+    patch = ROOT / "patches/runtime-0711.patch"
+    assert patch.is_file() and not patch.is_symlink() and patch.stat().st_size
+    subprocess.run(["git", "apply", "--stat", patch], check=True, stdout=subprocess.DEVNULL)
+
+
 def test_separate_recipe_workspaces(tmp_path):
     w = tmp_path / "work"
     w.mkdir(mode=0o700)

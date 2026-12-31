@@ -16,6 +16,9 @@ fi
 for tool in cmake nasm protoc pkg-config nvcc cargo rustc flock tar; do
     command -v "$tool" >/dev/null || { echo "Missing build dependency $tool" >&2; exit 1; }
 done
+if [[ ${1:-} == hy41-tp2-mxfp4-w12v3 ]]; then
+    "$pack/scripts/prepare_runtime.sh" "$work/runtime"
+fi
 mkdir -p "$work"/{tmp,native,src,logs,bin}
 cd "$work"
 if [[ ! -e venv/bin/python ]]; then
@@ -69,9 +72,7 @@ cp "$pack"/kernels/{dense_mla_sm89,sm89_fp8_moe,sm89_prefill_fp8_dense}.py src/h
 if [[ ! -e src/flashinfer/flashinfer/data/include ]]; then
     (cd src/flashinfer && "$py" -c 'import build_backend as b; b._create_data_dir(use_symlinks=True)')
 fi
-if [[ ${1:-} == hy41-tp2-mxfp4-w12v3 ]]; then
-    "$pack/scripts/prepare_runtime.sh" "$work/runtime"
-elif [[ ! -d runtime ]]; then
+if [[ ! -d runtime ]]; then
     tree=$(mktemp -d "$work/runtime.XXXXXXXX")
     git -C "$root" archive HEAD | tar xf - -C "$tree"
     (cd "$tree" && git apply "$pack/patches/helios-tp4-reuse-and-rank-placement.patch")
@@ -91,9 +92,12 @@ elif [[ ! -d runtime ]]; then
     fi
     mv "$tree" runtime
 fi
-if [[ ! -x bin/flare ]]; then
+# W12 source validation cannot establish which binary was left in bin/.
+if [[ ${1:-} == hy41-tp2-mxfp4-w12v3 || ! -x bin/flare ]]; then
     cargo build --release --locked -j "$jobs" --manifest-path runtime/flare-cli/Cargo.toml --bin flare --target-dir "$work/target"
-    install -m 755 target/release/flare bin/flare
+    replacement=$(mktemp bin/flare.XXXXXXXX)
+    install -m 755 target/release/flare "$replacement"
+    mv -fT "$replacement" bin/flare
 fi
 if [[ ! -f native/.installed ]]; then
     (cd src/hyperflare-exporter/heliopause && maturin build --locked --release --compatibility linux --interpreter "$py" -j "$jobs" -o "$work/native")
