@@ -1,0 +1,140 @@
+[
+  {
+    "rank": 0,
+    "allocation": "device-39",
+    "size_mib": 44308,
+    "host_ranges_mib": [
+      [
+        0,
+        354
+      ],
+      [
+        42260,
+        42752
+      ],
+      [
+        43410,
+        44298
+      ]
+    ]
+  },
+  {
+    "rank": 1,
+    "allocation": "device-39",
+    "size_mib": 44308,
+    "host_ranges_mib": [
+      [
+        0,
+        354
+      ],
+      [
+        42260,
+        42752
+      ],
+      [
+        43410,
+        44298
+      ]
+    ]
+  },
+  {
+    "allocation": "device-24",
+    "size_mib": 48,
+    "host_ranges_mib": [
+      [
+        0,
+        48
+      ]
+    ]
+  },
+  {
+    "allocation": "device-26",
+    "size_mib": 96,
+    "host_ranges_mib": [
+      [
+        0,
+        96
+      ]
+    ]
+  },
+  {
+    "allocation": "device-15",
+    "size_mib": 96,
+    "host_ranges_mib": [
+      [
+        0,
+        96
+      ]
+    ]
+  },
+  {
+    "allocation": "device-32",
+    "size_mib": 2,
+    "host_ranges_mib": [
+      [
+        0,
+        2
+      ]
+    ]
+  },
+  {
+    "allocation": "device-35",
+    "size_mib": 2,
+    "host_ranges_mib": [
+      [
+        0,
+        2
+      ]
+    ]
+  },
+  {
+    "allocation": "device-36",
+    "size_mib": 2,
+    "host_ranges_mib": [
+      [
+        0,
+        2
+      ]
+    ]
+  },
+  {
+    "allocation": "device-38",
+    "size_mib": 2,
+    "host_ranges_mib": [
+      [
+        0,
+        2
+      ]
+    ]
+  },
+  {
+    "allocation": "device-21",
+    "size_mib": 2,
+    "host_ranges_mib": [
+      [
+        0,
+        2
+      ]
+    ]
+  },
+  {
+    "allocation": "device-23",
+    "size_mib": 2,
+    "host_ranges_mib": [
+      [
+        0,
+        2
+      ]
+    ]
+  },
+  {
+    "allocation": "device-25",
+    "size_mib": 2,
+    "host_ranges_mib": [
+      [
+        0,
+        2
+      ]
+    ]
+  }
+]

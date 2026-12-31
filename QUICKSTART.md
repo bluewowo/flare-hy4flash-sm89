@@ -1,6 +1,6 @@
 # 从 BF16 权重部署 Hy4.1-Flash TP4
 
-[返回首页](README.md) · [Hy4.1 双卡 MXFP4](sm89-hy4-flash/docs/HY41_TP2.md) · [实现和测试](sm89-hy4-flash/docs/HY41_TP4.md) · [Hy4 四卡](QUICKSTART.hy4.md) · [Hy4 双卡](sm89-hy4-flash/docs/PART1_TP2_MXFP4.md)
+[返回首页](README.md) · [Hy4.1 双卡 MXFP4 · W12-v3 八路](sm89-hy4-flash/docs/HY41_TP2.md) · [实现和测试](sm89-hy4-flash/docs/HY41_TP4.md) · [Hy4 四卡](QUICKSTART.hy4.md) · [Hy4 双卡](sm89-hy4-flash/docs/PART1_TP2_MXFP4.md)
 
 ## 选择版本
 

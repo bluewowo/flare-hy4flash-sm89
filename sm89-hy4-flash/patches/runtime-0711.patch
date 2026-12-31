@@ -1,0 +1,2643 @@
+diff --git a/flare-cli/Cargo.lock b/flare-cli/Cargo.lock
+index 828651a..4c31206 100644
+--- a/flare-cli/Cargo.lock
++++ b/flare-cli/Cargo.lock
+@@ -1024,7 +1024,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "flare-cli"
+-version = "0.0.0"
++version = "0.7.11"
+ dependencies = [
+  "clap",
+  "flare",
+diff --git a/flare-cli/Cargo.toml b/flare-cli/Cargo.toml
+index 3f1232b..7f30674 100644
+--- a/flare-cli/Cargo.toml
++++ b/flare-cli/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "flare-cli"
+-version = "0.0.0"
++version = "0.7.11"
+ license = "Apache-2.0"
+ edition = "2024"
+ rust-version = "1.88"
+diff --git a/helios/proto/runtime_core.proto b/helios/proto/runtime_core.proto
+index 93bbdd0..569b81a 100644
+--- a/helios/proto/runtime_core.proto
++++ b/helios/proto/runtime_core.proto
+@@ -528,7 +528,8 @@ enum ToolParserKind {
+   ATEM = 7;
+   TML_JSON = 8;
+   TAGGED_JSON = 9;
+-  DELIMITED_ARGS_JSON = 10;
++  HY_ARGUMENT_TAGS = 10;
++  DELIMITED_ARGS_JSON = 110;
+ }
+ enum ReasoningParserKind {
+   REASONING_PARSER_UNSPECIFIED = 0;
+@@ -551,7 +552,8 @@ enum ImagePreparationKind {
+   GLM_IMAGE_PREPARATION = 8;
+   PATCH_MERGE_IMAGE_PREPARATION = 9;
+   PADDED_GRID_IMAGE_PREPARATION = 10;
+-  AREA_BUDGET_IMAGE_PREPARATION = 11;
++  ROW_NEWLINE_IMAGE_PREPARATION = 11;
++  AREA_BUDGET_IMAGE_PREPARATION = 111;
+   MAX_SIDE_PATCH_MERGE_IMAGE_PREPARATION = 12;
+ }
+ enum ImageLayoutKind {
+@@ -566,7 +568,8 @@ enum ImageLayoutKind {
+   GLM_IMAGE_LAYOUT = 8;
+   BRACKETED_IMAGE_LAYOUT = 9;
+   CLASS_TOKEN_IMAGE_LAYOUT = 10;
+-  ROW_BROKEN_IMAGE_LAYOUT = 11;
++  ROW_NEWLINE_IMAGE_LAYOUT = 11;
++  ROW_BROKEN_IMAGE_LAYOUT = 111;
+ }
+ message ToolParser {
+   ToolParserKind kind = 1;
+@@ -732,7 +735,8 @@ message ImageSettings {
+     Empty glm = 8;
+     PatchMergeImageSettings patch_merge = 9;
+     Empty padded_grid = 10;
+-    AreaBudgetImageSettings area_budget = 11;
++    RowNewlineImageSettings row_newline = 11;
++    AreaBudgetImageSettings area_budget = 111;
+     MaxSidePatchMergeImageSettings max_side_patch_merge = 12;
+   }
+ }
+@@ -1114,3 +1118,14 @@ message OutputReadback {
+ // COPY_DRAFT (2) is retained to decode legacy cores; serving ignores COPY_DRAFT graphs.
+ enum DraftSource { NO_DRAFT = 0; MTP = 1; COPY_DRAFT = 2; }
+ message InputBinding { string buffer_name = 1; uint64 host_offset = 2; uint64 nbytes = 3; }
++
++message RowNewlineImageSettings {
++  uint64 min_pixels = 1;
++  uint64 max_pixels = 2;
++  uint32 patch_size = 3;
++  uint32 merge_size = 4;
++  uint32 position_side = 5;
++  uint32 image_token_id = 6;
++  uint32 newline_token_id = 7;
++  uint32 video_token_id = 8;
++}
+diff --git a/helios/src/cuda.rs b/helios/src/cuda.rs
+index 1333f34..46af1c3 100644
+--- a/helios/src/cuda.rs
++++ b/helios/src/cuda.rs
+@@ -1032,6 +1032,12 @@ impl Stream {
+         self.allocate_host(nbytes, 3)
+     }
+ 
++    /// A stream wait must use a word allocated by the waiting CUDA context.
++    pub(crate) fn mapped_host_buffer_on(&self, context: usize, nbytes: usize) -> Result<PinnedHost> {
++        // SAFETY: NativeModel releases Engram buffers before destroying rank contexts.
++        unsafe { self.driver.with_context(context, || self.mapped_host_buffer(nbytes)) }
++    }
++
+     fn allocate_host(&self, nbytes: usize, flags: u32) -> Result<PinnedHost> {
+         let mut ctx: Handle = std::ptr::null_mut();
+         self.driver
+@@ -1638,6 +1644,10 @@ pub(crate) struct PinnedHost {
+ }
+ 
+ impl PinnedHost {
++    pub(crate) fn owner_context(&self) -> usize {
++        self.context
++    }
++
+     pub(crate) fn address(&self) -> usize {
+         self.handle
+     }
+diff --git a/helios/src/engram.rs b/helios/src/engram.rs
+index 01b3a27..eebc9e8 100644
+--- a/helios/src/engram.rs
++++ b/helios/src/engram.rs
+@@ -752,7 +752,7 @@ pub(crate) fn staging_bytes(index: &Index, max_tokens: usize, ranks: usize) -> R
+         let lanes = if table.per_rank { ranks.max(1) } else { 1 } as u64;
+         let payload = table.staging_payload_bytes(max_tokens)? as u64;
+         payload
+-            .checked_add(4)
++            .checked_add(if table.per_rank {4} else {4 * ranks.max(1) as u64})
+             .and_then(|bytes| bytes.checked_mul(STAGING_FRAMES as u64))
+             .and_then(|bytes| bytes.checked_mul(lanes))
+             .and_then(|bytes| total.checked_add(bytes))
+@@ -808,13 +808,13 @@ trait StagingSlot: Sync {
+ 
+ struct Staging {
+     data: PinnedHost,
+-    ready: PinnedHost,
++    ready: Vec<PinnedHost>,
+     error: Mutex<Option<Error>>,
+ }
+ 
+ impl Staging {
+     fn signal(&self, generation: u32) {
+-        unsafe { &*(self.ready.address() as *const AtomicU32) }.store(generation, Ordering::Release);
++        for word in &self.ready { unsafe { &*(word.address() as *const AtomicU32) }.store(generation, Ordering::Release); }
+     }
+ }
+ 
+@@ -2932,7 +2932,7 @@ impl Shared {
+     #[allow(clippy::too_many_arguments)]
+     pub(crate) fn attach_readers(
+         prepared: PreparedReaders,
+-        ranks: usize,
++        contexts: &[usize],
+         max_tokens: usize,
+         context: usize,
+         device: i32,
+@@ -2943,7 +2943,7 @@ impl Shared {
+         Self::with_readers(
+             prepared.index,
+             prepared.readers,
+-            ranks,
++            contexts,
+             max_tokens,
+             context,
+             device,
+@@ -2989,14 +2989,14 @@ impl Shared {
+             #[cfg(target_os = "linux")]
+             None,
+         )?;
+-        Self::attach_readers(prepared, ranks, max_tokens, context, device, None, prefetch)
++        Self::attach_readers(prepared, &vec![context; ranks], max_tokens, context, device, None, prefetch)
+     }
+ 
+     #[allow(clippy::too_many_arguments)]
+     fn with_readers(
+         index: Arc<Index>,
+         readers: Vec<reader::Reader>,
+-        ranks: usize,
++        contexts: &[usize],
+         max_tokens: usize,
+         context: usize,
+         device: i32,
+@@ -3004,6 +3004,7 @@ impl Shared {
+         pin_cpu_base: Option<usize>,
+         prefetch: bool,
+     ) -> Result<Arc<Self>> {
++        let ranks = contexts.len();
+         if ranks == 0 || ranks > 16 || max_tokens == 0 || readers.len() != index.tables.len() {
+             return Err("invalid embedding delivery geometry".into());
+         }
+@@ -3020,12 +3021,12 @@ impl Shared {
+             let lanes = if per_rank { ranks } else { 1 };
+             let staging_bytes = table.staging_payload_bytes(max_tokens)?;
+             let mut staging = Vec::with_capacity(lanes);
+-            for _ in 0..lanes {
++            for lane in 0..lanes {
+                 let mut frames = Vec::with_capacity(STAGING_FRAMES);
+                 for _ in 0..STAGING_FRAMES {
+                     frames.push(Staging {
+                         data: stream.mapped_host_buffer(staging_bytes)?,
+-                        ready: stream.mapped_host_buffer(4)?,
++                        ready: (if per_rank { &contexts[lane..=lane] } else { contexts }).iter().map(|&ctx| stream.mapped_host_buffer_on(ctx, 4)).collect::<Result<Vec<_>>>()?,
+                         error: Mutex::new(None),
+                     });
+                 }
+@@ -3398,7 +3399,9 @@ impl Transfers {
+             let mut flags = [0; STAGING_FRAMES];
+             let mut mapped_data = [0; STAGING_FRAMES];
+             for (frame, staging) in binding.shared.layers[i].staging[lane].iter().enumerate() {
+-                flags[frame] = stream.mapped_address(&staging.ready)?;
++                let word = staging.ready.get(if binding.shared.layers[i].per_rank {0} else {binding.rank}).ok_or("missing rank ready flag")?;
++                if word.owner_context() != manifest.context { return Err("wrong context for ready flag".into()); }
++                flags[frame] = stream.mapped_address(word)?;
+                 if map_data {
+                     mapped_data[frame] = stream.mapped_address(&staging.data)?;
+                 }
+@@ -3684,7 +3687,7 @@ mod tests {
+             prefetch: None,
+         };
+         let index = Index { tables: vec![table.clone(), table] };
+-        assert_eq!(staging_bytes(&index, 128, 3).unwrap(), 2 * 2 * (128 * 4 * (64 + 8) + 4));
++        assert_eq!(staging_bytes(&index, 128, 3).unwrap(), 2 * 2 * (128 * 4 * (64 + 8) + 12));
+         assert!(staging_bytes(&index, usize::MAX, 1).is_err());
+ 
+         // Per-rank compact staging multiplies staging frames by the rank count in the group.
+@@ -3702,7 +3705,7 @@ mod tests {
+         let legacy = Table { heads: 24, per_rank: false, ..compact.clone() };
+         let compact_bytes = staging_bytes(&Index { tables: vec![compact] }, 16384, 3).unwrap();
+         let legacy_bytes = staging_bytes(&Index { tables: vec![legacy] }, 16384, 3).unwrap();
+-        assert_eq!(compact_bytes - 3 * 2 * 4, legacy_bytes - 2 * 4);
++        assert_eq!(compact_bytes - 3 * 2 * 4, legacy_bytes - 3 * 2 * 4);
+     }
+ 
+     #[test]
+diff --git a/helios/src/engram/prepared.rs b/helios/src/engram/prepared.rs
+index 213628a..8ab151a 100644
+--- a/helios/src/engram/prepared.rs
++++ b/helios/src/engram/prepared.rs
+@@ -325,7 +325,7 @@ impl PreparedTables {
+             shared: Shared::with_readers(
+                 self.index.clone(),
+                 readers,
+-                1,
++                &[manifest.context],
+                 tokens,
+                 manifest.context,
+                 manifest.device,
+diff --git a/helios/src/frontend/images/conditioned.rs b/helios/src/frontend/images/conditioned.rs
+index bcf2e19..94c85a8 100644
+--- a/helios/src/frontend/images/conditioned.rs
++++ b/helios/src/frontend/images/conditioned.rs
+@@ -403,7 +403,7 @@ impl PreparedImageInput {
+         let patches = self.geometry.patches;
+         let interpolation = matches!(
+             self.processor.profile,
+-            Profile::Qwen(_) | Profile::Moonvit | Profile::Step | Profile::Radio | Profile::PaddedGrid
++            Profile::Qwen(_) | Profile::Moonvit | Profile::Step | Profile::Radio | Profile::PaddedGrid | Profile::RowNewline(_)
+         );
+         let sequences = if matches!(self.processor.profile, Profile::Step) {
+             let local = self.geometry.grid_thw[1] * self.geometry.grid_thw[2];
+diff --git a/helios/src/frontend/images/layouts/mod.rs b/helios/src/frontend/images/layouts/mod.rs
+index 1275246..956eb46 100644
+--- a/helios/src/frontend/images/layouts/mod.rs
++++ b/helios/src/frontend/images/layouts/mod.rs
+@@ -10,6 +10,7 @@ pub(crate) mod glm;
+ pub(crate) mod moonvit;
+ pub(crate) mod qwen;
+ pub(crate) mod radio;
++pub(crate) mod row_newline;
+ pub(crate) mod step;
+ pub(crate) mod bracketed;
+ pub(crate) mod class_token;
+diff --git a/helios/src/frontend/images/layouts/row_newline.rs b/helios/src/frontend/images/layouts/row_newline.rs
+new file mode 100644
+index 0000000..2dabff7
+--- /dev/null
++++ b/helios/src/frontend/images/layouts/row_newline.rs
+@@ -0,0 +1,251 @@
++/*
++ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ * SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++//! Expand each image placeholder into merged spatial rows terminated by a row-newline token,
++//! with 3D M-RoPE positions advancing by `max(H, W + 1)` per image.
++
++use crate::{
++    Result,
++    cache::ConditioningEvent,
++    frontend::{
++        RenderedPrompt,
++        images::{ImageDescription, ImageProcessor},
++    },
++    model::{PreparedInput, PromptData, contract::ImageTokenLayout},
++};
++
++pub(crate) fn prepare_input(
++    image_tokens: Option<&ImageTokenLayout>,
++    processor: Option<&ImageProcessor>,
++    rendered: &RenderedPrompt,
++    images: &[ImageDescription],
++) -> Result<PreparedInput> {
++    let tokens_spec = processor.and_then(ImageProcessor::row_newline_tokens);
++    if let (Some((image, _, _)), Some(layout)) = (tokens_spec, image_tokens)
++        && image != layout.feature_token
++    {
++        return Err("row-newline image_token_id differs from contract feature_token".into());
++    }
++    let image_token = tokens_spec
++        .map(|(image, _, _)| image)
++        .or_else(|| image_tokens.map(|layout| layout.feature_token))
++        .ok_or("row-newline image layout requires prepared image token settings")?;
++    if let Some((_, newline_token, video_token)) = tokens_spec {
++        if rendered.token_ids.contains(&video_token) {
++            return Err("video inputs are not supported by the image processor".into());
++        }
++        if rendered.token_ids.contains(&newline_token) {
++            return Err("prompt contains an unexpanded image newline token".into());
++        }
++    }
++    let placeholder_count = rendered
++        .token_ids
++        .iter()
++        .filter(|id| **id == image_token)
++        .count();
++    if placeholder_count != images.len() {
++        return Err("image placeholder count does not match input images".into());
++    }
++    if images.is_empty() {
++        let len = rendered.token_ids.len();
++        return Ok(PreparedInput {
++            tokens: rendered.token_ids.clone(),
++            token_expansions: vec![],
++            data: PromptData {
++            audio_reference: None, language_index: None,
++                positions: (0..len).map(|pos| [pos as i64; 3]).collect(),
++                vision_token_indices: vec![-1; len],
++                spans: vec![],
++            },
++            conditioning: vec![],
++            conditioned_inputs: vec![],
++        });
++    }
++    let processor = processor.ok_or("image processing is unavailable")?;
++    let (_, newline_token, _) = tokens_spec
++        .ok_or("row-newline image layout requires a row-newline image processor")?;
++    let processed = processor.describe_inputs(images)?;
++    let mut tokens = Vec::with_capacity(rendered.token_ids.len());
++    let mut positions = Vec::with_capacity(rendered.token_ids.len());
++    let mut vision_token_indices = Vec::with_capacity(rendered.token_ids.len());
++    let mut conditioning = Vec::with_capacity(images.len());
++    let mut token_expansions = Vec::with_capacity(images.len());
++    let mut current: i64 = 0;
++    let mut image_index = 0usize;
++    let mut feature_offset = 0usize;
++
++    for (source_index, &token) in rendered.token_ids.iter().enumerate() {
++        if token != image_token {
++            tokens.push(token);
++            positions.push([current, current, current]);
++            vision_token_indices.push(-1);
++            current += 1;
++            continue;
++        }
++        let geometry = &processed.geometry[image_index];
++        let grid_h = usize::try_from(geometry.grid_thw[1]).map_err(|_| "invalid vision height")?;
++        let grid_w = usize::try_from(geometry.grid_thw[2]).map_err(|_| "invalid vision width")?;
++        if geometry.grid_thw[0] != 1
++            || grid_h == 0
++            || grid_w == 0
++            || grid_h % 2 != 0
++            || grid_w % 2 != 0
++        {
++            return Err("row-newline image grid must have positive even spatial dimensions".into());
++        }
++        let height = grid_h / 2;
++        let width = grid_w / 2;
++        if height.checked_mul(width) != Some(geometry.tokens) {
++            return Err("row-newline image grid does not match feature count".into());
++        }
++        let start = tokens.len();
++        conditioning.push(ConditioningEvent {
++            position: start as u64,
++            identity: images[image_index].identity,
++        });
++        for y in 0..height {
++            for x in 0..width {
++                tokens.push(image_token);
++                positions.push([current, current + y as i64, current + x as i64]);
++                vision_token_indices.push((feature_offset + y * width + x) as i32);
++            }
++            tokens.push(newline_token);
++            positions.push([current, current + y as i64, current + width as i64]);
++            vision_token_indices.push(-1);
++        }
++        let expanded = height * (width + 1);
++        current += height.max(width + 1) as i64;
++        feature_offset += geometry.tokens;
++        image_index += 1;
++        token_expansions.push((source_index, expanded - 1));
++    }
++
++    Ok(PreparedInput {
++        tokens,
++        token_expansions,
++        data: PromptData {
++            audio_reference: None, language_index: None,
++            positions,
++            vision_token_indices,
++            spans: vec![],
++        },
++        conditioning,
++        conditioned_inputs: vec![],
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::frontend::images::{
++        ImageLimits, ImageSettings, RgbImage, RowNewlineImageSettings,
++    };
++
++    #[test]
++    fn row_newline_expansion_emits_newlines_and_advances_3d_positions() {
++        let processor = ImageProcessor::load(
++            ImageSettings::RowNewline(RowNewlineImageSettings {
++                min_pixels: 4096,
++                max_pixels: 4_194_304,
++                patch_size: 16,
++                merge_size: 2,
++                position_side: 128,
++                image_token_id: 120120,
++                newline_token_id: 120121,
++                video_token_id: 120124,
++            }),
++            ImageLimits {
++                max_patches_per_image: 16384,
++                max_total_patches: 16384,
++                patches_per_feature: 4,
++                ..Default::default()
++            },
++        )
++        .unwrap();
++        // 64x64 -> 4x4 patches -> H=2, W=2 merged -> 2 rows x (2 image + 1 newline) = 6 tokens.
++        let image = RgbImage::new(64, 64, vec![42; 64 * 64 * 3]).unwrap();
++        let desc = processor.describe_image(&image).unwrap();
++        assert_eq!(desc.geometry.tokens, 4);
++        let rendered = RenderedPrompt {
++            text: String::new(),
++            token_ids: vec![10, 120118, 120120, 120119, 11],
++            message_boundaries: vec![],
++            image_sources: vec![],
++            image_checkpoint_hints: vec![],
++            ordinary: vec![],
++        };
++        let prepared = prepare_input(None, Some(&processor), &rendered, &[desc]).unwrap();
++        assert_eq!(
++            prepared.tokens,
++            vec![10, 120118, 120120, 120120, 120121, 120120, 120120, 120121, 120119, 11]
++        );
++        assert_eq!(
++            prepared.data.vision_token_indices,
++            vec![-1, -1, 0, 1, -1, 2, 3, -1, -1, -1]
++        );
++        // Text tokens at 0, 1; image block starts at 2 with H=2, W+1=3 (max=3) -> next text at 5.
++        assert_eq!(
++            prepared.data.positions,
++            vec![
++                [0, 0, 0],
++                [1, 1, 1],
++                [2, 2, 2],
++                [2, 2, 3],
++                [2, 2, 4],
++                [2, 3, 2],
++                [2, 3, 3],
++                [2, 3, 4],
++                [5, 5, 5],
++                [6, 6, 6],
++            ]
++        );
++        assert_eq!(prepared.token_expansions, vec![(2, 5)]);
++        assert_eq!(prepared.conditioning.len(), 1);
++        assert_eq!(prepared.conditioning[0].position, 2);
++
++        // Text-only prompt emits 1D-equivalent 3D positions and rejects stray newline/video tokens.
++        let text_only = RenderedPrompt {
++            text: String::new(),
++            token_ids: vec![10, 11, 12],
++            message_boundaries: vec![],
++            image_sources: vec![],
++            image_checkpoint_hints: vec![],
++            ordinary: vec![],
++        };
++        let plain = prepare_input(None, Some(&processor), &text_only, &[]).unwrap();
++        assert_eq!(plain.data.positions, vec![[0, 0, 0], [1, 1, 1], [2, 2, 2]]);
++        assert_eq!(plain.data.vision_token_indices, vec![-1, -1, -1]);
++
++        for bad_token in [120120, 120121, 120124] {
++            let bad = RenderedPrompt {
++                text: String::new(),
++                token_ids: vec![10, bad_token],
++                message_boundaries: vec![],
++                image_sources: vec![],
++                image_checkpoint_hints: vec![],
++                ordinary: vec![],
++            };
++            assert!(prepare_input(None, Some(&processor), &bad, &[]).is_err());
++        }
++
++        // Mismatch between RowNewlineImageSettings.image_token_id and contract feature_token is rejected.
++        let matching_layout = ImageTokenLayout {
++            video_feature_token: Default::default(),
++            feature_token: 120120,
++            span: None,
++        };
++        assert!(prepare_input(Some(&matching_layout), Some(&processor), &text_only, &[]).is_ok());
++        let mismatched_layout = ImageTokenLayout {
++            video_feature_token: Default::default(),
++            feature_token: 999999,
++            span: None,
++        };
++        match prepare_input(Some(&mismatched_layout), Some(&processor), &text_only, &[]) {
++            Ok(_) => panic!("expected feature_token mismatch error"),
++            Err(err) => assert!(err.to_string().contains("feature_token")),
++        }
++    }
++}
+diff --git a/helios/src/frontend/images/mod.rs b/helios/src/frontend/images/mod.rs
+index 9e75dc2..181d7e4 100644
+--- a/helios/src/frontend/images/mod.rs
++++ b/helios/src/frontend/images/mod.rs
+@@ -30,6 +30,7 @@ pub(crate) mod max_side_patch_merge;
+ mod qwen;
+ mod radio;
+ mod resize;
++mod row_newline;
+ mod step;
+ pub mod video;
+ 
+@@ -337,6 +338,7 @@ pub enum ImageSettings {
+     Radio {},
+     Glm {},
+     PaddedGrid {},
++    RowNewline(RowNewlineImageSettings),
+     AreaBudget(AreaBudgetImageSettings),
+     MaxSidePatchMerge(MaxSidePatchMergeImageSettings),
+ }
+@@ -365,6 +367,7 @@ impl ImageSettings {
+             Self::Radio {} => ImagePreparationKind::Radio,
+             Self::Glm {} => ImagePreparationKind::Glm,
+             Self::PaddedGrid {} => ImagePreparationKind::PaddedGrid,
++            Self::RowNewline(_) => ImagePreparationKind::RowNewline,
+             Self::AreaBudget(_) => ImagePreparationKind::AreaBudget,
+             Self::MaxSidePatchMerge(_) => ImagePreparationKind::MaxSidePatchMerge,
+         }
+@@ -411,6 +414,18 @@ pub struct PatchMergeImageSettings {
+     pub end_token: String,
+ }
+ 
++#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct RowNewlineImageSettings {
++    pub min_pixels: usize,
++    pub max_pixels: usize,
++    pub patch_size: usize,
++    pub merge_size: usize,
++    pub position_side: usize,
++    pub image_token_id: u32,
++    pub newline_token_id: u32,
++    pub video_token_id: u32,
++}
+ #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+ #[serde(deny_unknown_fields)]
+ pub struct AreaBudgetImageSettings {
+@@ -444,6 +459,7 @@ enum Profile {
+     Radio,
+     Glm,
+     PaddedGrid,
++    RowNewline(row_newline::RowNewlineProcessor),
+     AreaBudget(area_budget::Processor),
+     MaxSidePatchMerge(max_side_patch_merge::Processor),
+ }
+@@ -479,6 +495,7 @@ impl ImageProcessor {
+             ImageSettings::Radio {} => Profile::Radio,
+             ImageSettings::Glm {} => Profile::Glm,
+             ImageSettings::PaddedGrid {} => Profile::PaddedGrid,
++            ImageSettings::RowNewline(settings) => Profile::RowNewline(row_newline::RowNewlineProcessor::load(&settings, limits)?),
+             ImageSettings::AreaBudget(settings) => Profile::AreaBudget(area_budget::Processor::load(settings, limits)?),
+             ImageSettings::MaxSidePatchMerge(settings) => {
+                 Profile::MaxSidePatchMerge(max_side_patch_merge::Processor::load(settings, limits)?)
+@@ -809,6 +826,7 @@ impl ImageProcessor {
+             Profile::Radio => ImagePreparationKind::Radio,
+             Profile::Glm => ImagePreparationKind::Glm,
+             Profile::PaddedGrid => ImagePreparationKind::PaddedGrid,
++            Profile::RowNewline(_) => ImagePreparationKind::RowNewline,
+             Profile::AreaBudget(_) => ImagePreparationKind::AreaBudget,
+             Profile::MaxSidePatchMerge(_) => ImagePreparationKind::MaxSidePatchMerge,
+         }
+@@ -1330,6 +1348,13 @@ impl ImageProcessor {
+         Ok(image)
+     }
+ 
++    pub(crate) fn row_newline_tokens(&self) -> Option<(u32, u32, u32)> {
++        match &self.profile {
++            Profile::RowNewline(profile) => Some(profile.tokens()),
++            _ => None,
++        }
++    }
++
+     pub fn geometry(&self, width: usize, height: usize) -> Result<ImageGeometry> {
+         match &self.profile {
+             Profile::Qwen(profile) => profile.patches.geometry(width, height),
+@@ -1342,6 +1367,7 @@ impl ImageProcessor {
+             Profile::Radio => radio::geometry(self.limits, width, height),
+             Profile::Glm => glm::geometry(self.limits, width, height),
+             Profile::PaddedGrid => padded_grid::geometry(self.limits, width, height),
++            Profile::RowNewline(profile) => profile.geometry(width, height),
+             Profile::AreaBudget(profile) => profile.geometry(width, height),
+             Profile::MaxSidePatchMerge(profile) => profile.geometry(width, height),
+         }
+@@ -1358,6 +1384,7 @@ impl ImageProcessor {
+             Profile::Radio => Err("RADIO resizing produces float32 pixels; use process".into()),
+             Profile::Glm => glm::resized_rgb(self.limits, image),
+             Profile::PaddedGrid => Err("padded-grid preparation pads with values outside RGB8; use process".into()),
++            Profile::RowNewline(profile) => profile.resized_rgb(image),
+             Profile::AreaBudget(profile) => profile.resized_rgb(image),
+             Profile::MaxSidePatchMerge(profile) => profile.resized_rgb(image),
+         }
+@@ -1379,6 +1406,7 @@ impl ImageProcessor {
+             Profile::Radio => radio::process(self.limits, images),
+             Profile::Glm => glm::process(self.limits, images),
+             Profile::PaddedGrid => padded_grid::process(self.limits, images),
++            Profile::RowNewline(profile) => profile.process(images),
+             Profile::AreaBudget(profile) => profile.process(images),
+             Profile::MaxSidePatchMerge(profile) => profile.process(images),
+         }
+@@ -1422,6 +1450,7 @@ impl ImageProcessor {
+             Profile::Radio => Err("RADIO image expansion requires its model contract".into()),
+             Profile::Glm => Err("GLM image expansion requires its prepared layout".into()),
+             Profile::PaddedGrid => Err("padded-grid image expansion requires its prepared layout".into()),
++            Profile::RowNewline(_) => Err("row-newline image expansion requires its prepared layout".into()),
+             Profile::AreaBudget(_) => {
+                 Err("area-budget image expansion requires its prepared layout".into())
+             }
+@@ -1439,7 +1468,7 @@ pub(super) fn fixed_patch_features(
+         | ImagePreparationKind::DeepseekRowMajor
+         | ImagePreparationKind::Moonvit
+         | ImagePreparationKind::Step => Some(588),
+-        ImagePreparationKind::Radio => Some(768),
++        ImagePreparationKind::Radio | ImagePreparationKind::RowNewline => Some(768),
+         ImagePreparationKind::Glm => Some(1176),
+         ImagePreparationKind::PaddedGrid => Some(padded_grid::FEATURES),
+         ImagePreparationKind::PatchMerge
+diff --git a/helios/src/frontend/images/packing.rs b/helios/src/frontend/images/packing.rs
+index e5f6350..49ad503 100644
+--- a/helios/src/frontend/images/packing.rs
++++ b/helios/src/frontend/images/packing.rs
+@@ -42,6 +42,7 @@ pub(crate) fn pixel_row_width(
+         ImageLayoutKind::Moonvit => ImagePreparationKind::Moonvit,
+         ImageLayoutKind::Step => ImagePreparationKind::Step,
+         ImageLayoutKind::Radio => ImagePreparationKind::Radio,
++        ImageLayoutKind::RowNewline => ImagePreparationKind::RowNewline,
+         ImageLayoutKind::Glm => ImagePreparationKind::Glm,
+         ImageLayoutKind::ClassToken => ImagePreparationKind::PaddedGrid,
+         ImageLayoutKind::Bracketed | ImageLayoutKind::RowBroken => unreachable!(),
+@@ -77,6 +78,7 @@ pub(crate) fn tensor_layout(
+             | ImageLayoutKind::Step
+             | ImageLayoutKind::Radio
+             | ImageLayoutKind::ClassToken
++            | ImageLayoutKind::RowNewline
+             | ImageLayoutKind::RowBroken,
+             "vision_num_features",
+         ) => (Int32, 1),
+@@ -85,7 +87,8 @@ pub(crate) fn tensor_layout(
+             | ImageLayoutKind::Moonvit
+             | ImageLayoutKind::Step
+             | ImageLayoutKind::Radio
+-            | ImageLayoutKind::ClassToken,
++            | ImageLayoutKind::ClassToken
++            | ImageLayoutKind::RowNewline,
+             "vision_interpolation_indices",
+         ) => (Int64, patches * 4),
+         (
+@@ -93,14 +96,15 @@ pub(crate) fn tensor_layout(
+             | ImageLayoutKind::Moonvit
+             | ImageLayoutKind::Step
+             | ImageLayoutKind::Radio
+-            | ImageLayoutKind::ClassToken,
++            | ImageLayoutKind::ClassToken
++            | ImageLayoutKind::RowNewline,
+             "vision_interpolation_weights",
+         ) => (Float32, patches * 4),
+         (ImageLayoutKind::Mimo, "vision_column_indices" | "vision_row_indices") => {
+             (Int32, patches / 4)
+         }
+         (
+-            ImageLayoutKind::Deepseek | ImageLayoutKind::DeepseekRowMajor | ImageLayoutKind::Moonvit | ImageLayoutKind::Radio,
++            ImageLayoutKind::Deepseek | ImageLayoutKind::DeepseekRowMajor | ImageLayoutKind::Moonvit | ImageLayoutKind::Radio | ImageLayoutKind::RowNewline,
+             "vision_merge_indices",
+         ) => (Int32, patches),
+         (ImageLayoutKind::Step, "vision_downsample1_indices") => (Int32, patches / 4 * 9),
+@@ -129,7 +133,7 @@ pub(crate) fn prepare(
+         ImageLayoutKind::Qwen | ImageLayoutKind::Glm => qwen(config, handle, images, image, destination_feature_offset),
+         ImageLayoutKind::Mimo => mimo(config, handle, images, image, destination_feature_offset),
+         ImageLayoutKind::Deepseek | ImageLayoutKind::DeepseekRowMajor => deepseek(config, handle, images, image, destination_feature_offset),
+-        ImageLayoutKind::Moonvit | ImageLayoutKind::Radio => spatial_merge(config, handle, images, image, destination_feature_offset),
++        ImageLayoutKind::Moonvit | ImageLayoutKind::Radio | ImageLayoutKind::RowNewline => spatial_merge(config, handle, images, image, destination_feature_offset),
+         ImageLayoutKind::Step => step(config, handle, images, image, destination_feature_offset),
+         ImageLayoutKind::ClassToken => class_token(config, handle, images, image, destination_feature_offset),
+         ImageLayoutKind::RowBroken => row_broken(config, handle, images, image, destination_feature_offset),
+@@ -148,7 +152,7 @@ fn qwen(
+         Some(ImageLayoutKind::Moonvit | ImageLayoutKind::Step)
+     ) {
+         588
+-    } else if config.contract.frontend.image_layout == Some(ImageLayoutKind::Radio) {
++    } else if matches!(config.contract.frontend.image_layout, Some(ImageLayoutKind::Radio | ImageLayoutKind::RowNewline)) {
+         768
+     } else if config.contract.frontend.image_layout == Some(ImageLayoutKind::Glm) {
+         1176
+@@ -423,10 +427,15 @@ fn spatial_merge(
+         .ok_or("missing scheduled image")?;
+     let h = usize::try_from(geometry.grid_thw[1]).map_err(|_| "invalid vision height")?;
+     let w = usize::try_from(geometry.grid_thw[2]).map_err(|_| "invalid vision width")?;
+-    let max_side = if config.contract.frontend.image_layout == Some(ImageLayoutKind::Radio) {
+-        13312
+-    } else {
+-        512
++    let max_side = match config.contract.frontend.image_layout {
++        Some(ImageLayoutKind::Radio) => 13312,
++        Some(ImageLayoutKind::RowNewline) => *config
++            .contract
++            .vision
++            .patch_capacities
++            .last()
++            .ok_or("missing vision patch capacities")?,
++        _ => 512,
+     };
+     if h == 0
+         || w == 0
+diff --git a/helios/src/frontend/images/row_newline.rs b/helios/src/frontend/images/row_newline.rs
+new file mode 100644
+index 0000000..c2568c9
+--- /dev/null
++++ b/helios/src/frontend/images/row_newline.rs
+@@ -0,0 +1,328 @@
++/*
++ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
++ * SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
++ * SPDX-License-Identifier: Apache-2.0
++ */
++
++//! Dynamic-aspect row-major patch profile with learned position interpolation and row newlines.
++
++use super::*;
++
++pub(super) const PATCH_SIZE: usize = 16;
++pub(super) const MERGE_SIZE: usize = 2;
++pub(super) const FEATURES: usize = 3 * PATCH_SIZE * PATCH_SIZE;
++
++#[derive(Clone)]
++pub(super) struct RowNewlineProcessor {
++    pub(super) limits: ImageLimits,
++    pub(super) min_pixels: usize,
++    pub(super) max_pixels: usize,
++    pub(super) patch_size: usize,
++    pub(super) merge_size: usize,
++    pub(super) position_side: usize,
++    pub(super) image_token_id: u32,
++    pub(super) newline_token_id: u32,
++    pub(super) video_token_id: u32,
++}
++
++impl RowNewlineProcessor {
++    pub(super) fn load(settings: &RowNewlineImageSettings, limits: ImageLimits) -> Result<Self> {
++        if settings.min_pixels == 0
++            || settings.max_pixels < settings.min_pixels
++            || settings.patch_size != PATCH_SIZE
++            || settings.merge_size != MERGE_SIZE
++            || settings.position_side == 0
++            || settings.image_token_id == settings.newline_token_id
++            || settings.image_token_id == settings.video_token_id
++            || settings.newline_token_id == settings.video_token_id
++        {
++            return Err("invalid prepared row-newline image settings".into());
++        }
++        Ok(Self {
++            limits,
++            min_pixels: settings.min_pixels,
++            max_pixels: settings.max_pixels,
++            patch_size: settings.patch_size,
++            merge_size: settings.merge_size,
++            position_side: settings.position_side,
++            image_token_id: settings.image_token_id,
++            newline_token_id: settings.newline_token_id,
++            video_token_id: settings.video_token_id,
++        })
++    }
++
++    pub(super) fn tokens(&self) -> (u32, u32, u32) {
++        (self.image_token_id, self.newline_token_id, self.video_token_id)
++    }
++
++    pub(super) fn geometry(&self, width: usize, height: usize) -> Result<ImageGeometry> {
++        check_input_extent(self.limits, width, height)?;
++        if width.max(height) as f64 / width.min(height) as f64 > 200.0 {
++            return Err(Error::frontend(FrontendError::Input(Failure::new(
++                "image aspect ratio exceeds 200",
++            ))));
++        }
++        let factor = (self.patch_size * self.merge_size) as f64;
++        let (h, w) = (height as f64, width as f64);
++        let mut target_h = (h / factor).round_ties_even() * factor;
++        let mut target_w = (w / factor).round_ties_even() * factor;
++        if target_h * target_w > self.max_pixels as f64 {
++            let beta = (h * w / self.max_pixels as f64).sqrt();
++            target_h = ((h / beta / factor).floor() * factor).max(factor);
++            target_w = ((w / beta / factor).floor() * factor).max(factor);
++        } else if target_h * target_w < self.min_pixels as f64 {
++            let beta = (self.min_pixels as f64 / (h * w)).sqrt();
++            target_h = (h * beta / factor).ceil() * factor;
++            target_w = (w * beta / factor).ceil() * factor;
++        }
++        let height = target_h.max(factor) as usize;
++        let width = target_w.max(factor) as usize;
++        let grid_h = height / self.patch_size;
++        let grid_w = width / self.patch_size;
++        let patches = grid_h * grid_w;
++        check_image_patches(self.limits, patches)?;
++        Ok(ImageGeometry {
++            height,
++            width,
++            grid_thw: [1, grid_h as i64, grid_w as i64],
++            patches,
++            tokens: patches / (self.merge_size * self.merge_size),
++        })
++    }
++
++    pub(super) fn resized_rgb(&self, image: &RgbImage) -> Result<(ImageGeometry, Vec<u8>)> {
++        let geometry = self.geometry(image.width, image.height)?;
++        Ok((geometry, resize::resize(image, geometry.width, geometry.height)))
++    }
++
++    pub(super) fn process(&self, images: &[RgbImage]) -> Result<ProcessedImages> {
++        self.limits.check_batch(images.len(), 0)?;
++        let geometry: Vec<_> = images
++            .iter()
++            .map(|image| self.geometry(image.width, image.height))
++            .collect::<Result<_>>()?;
++        let total: usize = geometry
++            .iter()
++            .try_fold(0usize, |sum, image| sum.checked_add(image.patches))
++            .ok_or_else(|| {
++                Error::frontend(FrontendError::Input(Failure::new("patch count overflow")))
++            })?;
++        self.limits.check_batch(images.len(), total)?;
++        let mut result = ProcessedImages {
++            geometry,
++            cu_seqlens: vec![0],
++            ..Default::default()
++        };
++        result.reserve_outputs(total, FEATURES, true, images.len(), images.len() + 1)?;
++        let normalized: [f32; 256] =
++            std::array::from_fn(|value| (value as f32 * (1.0 / 255.0) - 0.5) / 0.5);
++        let side = self.position_side;
++        for (image, geometry) in images.iter().zip(&result.geometry) {
++            let pixels = resize::resize(image, geometry.width, geometry.height);
++            let grid_h = geometry.height / self.patch_size;
++            let grid_w = geometry.width / self.patch_size;
++            let y_axis: Vec<_> = (0..grid_h)
++                .map(|row| interpolation_axis(row, grid_h, side))
++                .collect();
++            let x_axis: Vec<_> = (0..grid_w)
++                .map(|col| interpolation_axis(col, grid_w, side))
++                .collect();
++            // Patches follow row-major spatial order without temporal duplication.
++            for (row, &(yi, yw)) in y_axis.iter().enumerate() {
++                for (col, &(xi, xw)) in x_axis.iter().enumerate() {
++                    result.position_ids.push([row as i64, col as i64]);
++                    result.interpolation_indices.push([
++                        (yi[0] * side + xi[0]) as i64,
++                        (yi[0] * side + xi[1]) as i64,
++                        (yi[1] * side + xi[0]) as i64,
++                        (yi[1] * side + xi[1]) as i64,
++                    ]);
++                    result.interpolation_weights.push([
++                        yw[0] * xw[0],
++                        yw[0] * xw[1],
++                        yw[1] * xw[0],
++                        yw[1] * xw[1],
++                    ]);
++                    for channel in 0..3 {
++                        for y in 0..self.patch_size {
++                            for x in 0..self.patch_size {
++                                let byte = pixels[((row * self.patch_size + y) * geometry.width
++                                    + col * self.patch_size
++                                    + x)
++                                    * 3
++                                    + channel];
++                                result.pixel_values.push(normalized[byte as usize]);
++                            }
++                        }
++                    }
++                }
++            }
++            result
++                .cu_seqlens
++                .push(result.cu_seqlens.last().unwrap() + geometry.patches as i32);
++        }
++        Ok(result)
++    }
++}
++
++/// Bilinear coordinates matching `F.interpolate(..., scale_factor=(size + 0.1) / side,
++/// mode="bilinear", align_corners=False)`. Under ATen's `area_pixel_compute_scale`,
++/// `output_size == input_size` resolves to `scale = 1.0` per axis, sampling each index
++/// directly without interpolation.
++fn interpolation_axis(index: usize, size: usize, side: usize) -> ([usize; 2], [f32; 2]) {
++    if size == side {
++        return ([index, index], [1.0, 0.0]);
++    }
++    let scale_factor = (size as f64 + 0.1) / side as f64;
++    let scale = (1.0 / scale_factor) as f32;
++    let source = (scale * (index as f32 + 0.5) - 0.5).max(0.0);
++    let lo = (source as usize).min(side - 1);
++    if lo >= side - 1 {
++        ([side - 1, side - 1], [1.0, 0.0])
++    } else {
++        let frac = source - lo as f32;
++        ([lo, lo + 1], [1.0 - frac, frac])
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn default_settings() -> RowNewlineImageSettings {
++        RowNewlineImageSettings {
++            min_pixels: 4096,
++            max_pixels: 4_194_304,
++            patch_size: 16,
++            merge_size: 2,
++            position_side: 128,
++            image_token_id: 120120,
++            newline_token_id: 120121,
++            video_token_id: 120124,
++        }
++    }
++
++    #[test]
++    fn settings_validation_rejects_invalid_geometry_or_colliding_tokens() {
++        let base = default_settings();
++        for bad in [
++            RowNewlineImageSettings { min_pixels: 0, ..base.clone() },
++            RowNewlineImageSettings { max_pixels: 1024, ..base.clone() },
++            RowNewlineImageSettings { patch_size: 14, ..base.clone() },
++            RowNewlineImageSettings { merge_size: 3, ..base.clone() },
++            RowNewlineImageSettings { position_side: 0, ..base.clone() },
++            RowNewlineImageSettings { newline_token_id: base.image_token_id, ..base.clone() },
++            RowNewlineImageSettings { video_token_id: base.newline_token_id, ..base.clone() },
++        ] {
++            assert!(RowNewlineProcessor::load(&bad, ImageLimits::default()).is_err(), "{bad:?}");
++        }
++    }
++
++    #[test]
++    fn geometry_and_row_major_patches_match_profile_contract() {
++        let processor = RowNewlineProcessor::load(
++            &default_settings(),
++            ImageLimits {
++                max_patches_per_image: 16384,
++                max_total_patches: 16384,
++                patches_per_feature: 4,
++                ..Default::default()
++            },
++        )
++        .unwrap();
++        let small = processor.geometry(37, 29).unwrap();
++        assert_eq!(small.width, 96);
++        assert_eq!(small.height, 64);
++        assert_eq!(small.grid_thw, [1, 4, 6]);
++        assert_eq!(small.patches, 24);
++        assert_eq!(small.tokens, 6);
++
++        let full = processor.geometry(2048, 2048).unwrap();
++        assert_eq!(full.grid_thw, [1, 128, 128]);
++        assert_eq!(full.patches, 16384);
++        assert_eq!(full.tokens, 4096);
++
++        let image = RgbImage::new(
++            64,
++            64,
++            (0..64 * 64 * 3).map(|i| (i % 256) as u8).collect(),
++        )
++        .unwrap();
++        let processed = processor.process(&[image]).unwrap();
++        assert_eq!(processed.geometry[0].grid_thw, [1, 4, 4]);
++        assert_eq!(processed.pixel_values.len(), 16 * FEATURES);
++        assert_eq!(processed.position_ids[0], [0, 0]);
++        assert_eq!(processed.position_ids[1], [0, 1]);
++        assert_eq!(processed.position_ids[4], [1, 0]);
++        assert_eq!(processed.cu_seqlens, [0, 16]);
++        for (indices, weights) in processed
++            .interpolation_indices
++            .iter()
++            .zip(&processed.interpolation_weights)
++        {
++            assert!(indices.iter().all(|i| (0..128 * 128).contains(i)));
++            assert!((weights.iter().sum::<f32>() - 1.0).abs() < 1e-6);
++        }
++        // Identity axis (size == side) maps each patch directly to its learned position.
++        let ([lo, hi], [w0, w1]) = interpolation_axis(73, 128, 128);
++        assert_eq!((lo, hi, w0, w1), (73, 73, 1.0, 0.0));
++    }
++
++    #[test]
++    fn interpolation_axis_and_resized_rgb_match_pytorch_and_resize_reference() {
++        // Exact source positions verified against PyTorch
++        // F.interpolate(grid, scale_factor=(size + 0.1) / 128.0, mode="bilinear", align_corners=False)
++        // on linear coordinate ramps (side=128).
++        let eval = |index: usize, size: usize| -> f32 {
++            let ([lo, hi], [w0, w1]) = interpolation_axis(index, size, 128);
++            lo as f32 * w0 + hi as f32 * w1
++        };
++        // (128, 128) identity axis and (128, 64) mixed identity + scaled axes.
++        for i in [0, 1, 63, 127] {
++            assert_eq!(eval(i, 128), i as f32);
++        }
++        // size=64 (matches (128, 64) width axis and (64, 64) both axes).
++        assert!((eval(0, 64) - 0.498_440).abs() < 1e-5, "got {}", eval(0, 64));
++        assert!((eval(1, 64) - 2.495_320).abs() < 1e-5, "got {}", eval(1, 64));
++        assert!((eval(63, 64) - 126.301_865).abs() < 1e-4, "got {}", eval(63, 64));
++        // size=48 and size=32 (matches (48, 32) rectangular image).
++        assert!((eval(0, 48) - 0.830_561).abs() < 1e-5, "got {}", eval(0, 48));
++        assert!((eval(1, 48) - 3.491_684).abs() < 1e-5, "got {}", eval(1, 48));
++        assert!((eval(47, 48) - 125.903_320).abs() < 1e-4, "got {}", eval(47, 48));
++        assert!((eval(0, 32) - 1.493_770).abs() < 1e-5, "got {}", eval(0, 32));
++        assert!((eval(31, 32) - 125.107_483).abs() < 1e-4, "got {}", eval(31, 32));
++
++        // Non-uniform rectangular RGB image checked against independent Transformers
++        // HunYuanVLImageProcessor.resize / PyTorch uint8 F.interpolate(mode="bicubic",
++        // align_corners=False, antialias=True) reference output for 101x73 -> 96x64.
++        let processor = RowNewlineProcessor::load(
++            &default_settings(),
++            ImageLimits {
++                max_patches_per_image: 16384,
++                max_total_patches: 16384,
++                patches_per_feature: 4,
++                ..Default::default()
++            },
++        )
++        .unwrap();
++        let (w, h) = (101, 73);
++        let data: Vec<u8> = (0..w * h * 3).map(|i| ((i * 37 + 13) % 256) as u8).collect();
++        let image = RgbImage::new(w, h, data).unwrap();
++        let (geom, resized) = processor.resized_rgb(&image).unwrap();
++        assert_eq!((geom.width, geom.height), (96, 64));
++        assert_eq!(resized.len(), 96 * 64 * 3);
++        assert_eq!(
++            &resized[..12],
++            &[39, 77, 81, 131, 148, 182, 215, 43, 52, 94, 148, 144]
++        );
++        assert_eq!(
++            &resized[resized.len() - 12..],
++            &[78, 109, 105, 163, 201, 210, 34, 71, 105, 128, 172, 176]
++        );
++        use sha2::{Digest, Sha256};
++        assert_eq!(
++            format!("{:x}", Sha256::digest(&resized)),
++            "ff29d69b81a1c12431a3b60bb15729a565cc3455a61b7c07b5f000bf189d5d9c"
++        );
++    }
++}
+diff --git a/helios/src/frontend/mod.rs b/helios/src/frontend/mod.rs
+index fec7f0a..02a82c4 100644
+--- a/helios/src/frontend/mod.rs
++++ b/helios/src/frontend/mod.rs
+@@ -2077,6 +2077,24 @@ impl Frontend {
+             }
+         }
+         let mut messages = messages.to_vec();
++        // Local opt-in for Hy4.1. Content remains ordinary text, not control tokens.
++        if context.get("tools").and_then(Json::as_array).is_some_and(|v| !v.is_empty())
++            && context.get("tool_choice").and_then(Json::as_str) != Some("none")
++            && self.template_source.contains("toolcalls_begin_token")
++            && self.template_source.contains(":opensource")
++            && std::env::var("HY41_NATIVE_TOOL_HINT").as_deref() == Ok("1")
++        {
++            const HINT: &str = "For a function call use the native format <tool_calls:opensource><tool_call:opensource>{function-name}<arg_key:opensource>{argument-name}</arg_key:opensource><arg_value:opensource>{value}</arg_value:opensource></tool_call:opensource></tool_calls:opensource>. Repeat the key and value pair for each parameter.";
++            if messages[0].get("role").and_then(Json::as_str) == Some("system") {
++                if let Some(text) = messages[0].get("content").and_then(Json::as_str)
++                    && !text.contains(HINT)
++                {
++                    messages[0]["content"] = Json::String(format!("{text}\n\n{HINT}"));
++                }
++            } else {
++                messages.insert(0, serde_json::json!({"role":"system", "content":HINT}));
++            }
++        }
+         let mut image_sources = Vec::new();
+         let mut image_checkpoint_hints = Vec::new();
+         let mut checkpoint_hints = Vec::new();
+diff --git a/helios/src/grammar/strict.rs b/helios/src/grammar/strict.rs
+index 9549321..aba6fc0 100644
+--- a/helios/src/grammar/strict.rs
++++ b/helios/src/grammar/strict.rs
+@@ -2604,6 +2604,7 @@ impl GrammarCompiler {
+                 presentation,
+                 &mut budget,
+             ),
++            ToolParserKind::HyArgumentTags => self.compile_strict_hy(answer_constraint, envelope, plan, presentation),
+             ToolParserKind::GlmArgumentTags => {
+                 self.compile_strict_glm(answer_constraint, envelope, plan, presentation)
+             }
+@@ -3641,6 +3642,135 @@ impl GrammarCompiler {
+         self.finish_composed(rules, subgrammars)
+     }
+ 
++    fn compile_strict_hy(
++        &self,
++        answer_constraint: Option<AnswerConstraint<'_>>,
++        envelope: &OutputEnvelope,
++        plan: &ToolGrammarPlan,
++        mut presentation: Option<&mut crate::output::tagged::OutputConfig>,
++    ) -> Result<RequestGrammar> {
++        let mut rules = String::from("HY_WS1: /\\s+/\nws: HY_WS1?\n");
++        let mut subgrammars = Vec::new();
++        let has_structured_answer = self.prepare_answer_subgrammar(
++            answer_constraint,
++            true,
++            !plan.require_call,
++            &mut subgrammars,
++        )?;
++        if !has_structured_answer {
++            push_tagged_answer(&mut subgrammars, r"<tool_calls:opensource>");
++        }
++
++        let outer = self.marker("<tool_calls:opensource>");
++        let end_outer = self.marker("</tool_calls:opensource>");
++        let inner = self.marker("<tool_call:opensource>");
++        let tc_close_rule = self.marker("</tool_call:opensource>");
++        // Automatic choice permits prose. Keep the Hy tool branch closed over declared names.
++        let mut call_alts = Vec::new();
++
++        for (t_idx, tool) in plan.tools.iter().enumerate() {
++            let nlit = serde_json::to_string(&tool.name).unwrap();
++            match tool.constraint {
++                ToolConstraint::StrictSchema(schema) => {
++                    let empty = Map::new();
++                    let props = schema
++                        .get("properties")
++                        .and_then(Value::as_object)
++                        .unwrap_or(&empty);
++                    let mut hints =
++                        wire_hints(presentation.as_deref_mut(), &tool.name, !props.is_empty())?;
++                    let mut param_seq = Vec::with_capacity(props.len());
++                    for (p_idx, (prop_name, prop_schema)) in props.iter().enumerate() {
++                        let open_lit = serde_json::to_string(&format!(
++                            "<arg_key:opensource>{prop_name}</arg_key:opensource><arg_value:opensource>"
++                        ))
++                        .unwrap();
++                        let pname = format!("hy_param_{t_idx}_{p_idx}");
++                        match split_top_property(schema, prop_schema) {
++                            SplitBranches::Pure {
++                                string_branch: Some(sb),
++                                nonstring_branch: None,
++                            } => {
++                                set_wire_hint(&mut hints, prop_name, prop_schema, true);
++                                let s_sub = format!("hy_s_{t_idx}_{p_idx}");
++                                let g = build_raw_string_with_close_subgrammar(
++                                    &tool.name,
++                                    s_sub.clone(),
++                                    &sb,
++                                    ParameterClose::Text("</arg_value:opensource>"),
++                                    &["</arg_value:opensource>", "</tool_call:opensource>", "</tool_calls:opensource>"],
++                                )?;
++                                subgrammars.push(g);
++                                rules.push_str(&format!("{pname}: {open_lit} @{s_sub}\n"));
++                            }
++                            SplitBranches::Pure {
++                                string_branch: None,
++                                nonstring_branch: Some(nb),
++                            } => {
++                                set_wire_hint(&mut hints, prop_name, prop_schema, false);
++                                let j_ref = push_json_param_subgrammar(
++                                    &mut subgrammars,
++                                    format!("hy_j_{t_idx}_{p_idx}"),
++                                    schema,
++                                    &nb,
++                                );
++                                rules.push_str(&format!(
++                                    "{pname}: {open_lit} {j_ref} \"</arg_value:opensource>\"\n"
++                                ));
++                            }
++                            _ => {
++                                return Err(grammar_err(format!(
++                                    "strict tool {:?} property {prop_name:?} mixes string and non-string types, which is ambiguous in Hy argument-tag syntax",
++                                    tool.name
++                                )));
++                            }
++                        }
++                        param_seq.push(pname);
++                    }
++                    let cname = format!("hy_call_{t_idx}");
++                    if param_seq.is_empty() {
++                        rules.push_str(&format!("{cname}: ws {nlit} ws {tc_close_rule}\n"));
++                    } else {
++                        rules.push_str(&format!(
++                            "{cname}: ws {nlit} ws {} ws {tc_close_rule}\n",
++                            param_seq.join(" ws ")
++                        ));
++                    }
++                    call_alts.push(cname);
++                }
++                _ => return Err(grammar_err("Hy strict mode requires a strict schema on each tool")),
++            }
++        }
++        if call_alts.is_empty() {
++            return Err(grammar_err("Hy strict mode requires at least one function"));
++        }
++        let more = if plan.single_call { "" } else { " (ws hy_tool)*" };
++        rules.push_str(&format!(
++            "hy_call: {}\nhy_after: ws {inner} hy_call ws {end_outer}\nhy_tool: {outer} hy_after\nhy_tools: hy_tool{more}\n",
++            call_alts.join(" | ")
++        ));
++        let body = if plan.require_call {
++            "hy_tools"
++        } else if has_structured_answer {
++            "(@answer | hy_tools)"
++        } else {
++            "(@plain_answer | hy_tools)"
++        };
++        if envelope.tool_body_start {
++            rules.push_str(&format!("start: hy_after{more} ws\n"));
++        } else if let Some(end) = envelope.reasoning_end.as_deref() {
++            let mut rg = GrammarWithLexer::from_lark(format!(
++                "{}start: reasoning\n", self.region("reasoning", end)
++            ));
++            rg.name = Some("hy_reasoning".into());
++            subgrammars.push(rg);
++            rules.push_str(&format!("start: @hy_reasoning ws {body} ws\n"));
++        } else {
++            rules.push_str(&format!("start: ws {body} ws\n"));
++        }
++        self.finish_composed(rules, subgrammars)
++    }
++
+     fn compile_strict_glm(
+         &self,
+         answer_constraint: Option<AnswerConstraint<'_>>,
+@@ -7898,6 +8028,41 @@ eof_line: \"*** End of File\" LF
+         assert!(!rg.allows(u32::from(b'|')));
+     }
+ 
++    #[test]
++    fn hy_strict_declared_search_auto_and_required() {
++        let tokenizer = crate::grammar::tests::byte_tokenizer();
++        let compiler = GrammarCompiler::new(&tokenizer, tokenizer.get_vocab_size(true), &[256], &[]).unwrap();
++        let schema = json!({
++            "type":"object","properties":{"queries":{"type":"array","items":{"type":"string"}}},
++            "required":["queries"],"additionalProperties":false
++        });
++        let env = OutputEnvelope {
++            recipient: None, delimited_args: None, reasoning_end: None, tool: None,
++            function: None, tool_ends_reasoning: false, tool_body_start: false,
++            response: None, message_close: None,
++        };
++        let accepts = |require_call:bool, s:&str| {
++            let plan = ToolGrammarPlan {
++                tools: vec![StrictToolSpec {
++                    name:"web_search".into(), constraint:ToolConstraint::StrictSchema(&schema),
++                }],
++                syntax:Some((ToolParserKind::HyArgumentTags,0,String::new())),
++                dsml_token:None,allow_undeclared:!require_call,require_call,single_call:true,
++            };
++            let mut g = compiler.compile_presented_strict_tools(None,Some(&env),&plan,None).unwrap();
++            s.bytes().all(|id|g.advance(id.into()).is_ok()) && g.advance(256).is_ok()
++        };
++        let ok = r#"<tool_calls:opensource><tool_call:opensource>web_search<arg_key:opensource>queries</arg_key:opensource><arg_value:opensource>["a","b"]</arg_value:opensource></tool_call:opensource></tool_calls:opensource>"#;
++        assert!(accepts(false,"hello"));
++        assert!(!accepts(true,"hello"));
++        for forced in [true,false] {
++            assert!(accepts(forced,ok));
++            assert!(!accepts(forced,&ok.replace("web_search","other")));
++            assert!(!accepts(forced,&ok.replace(']',"")));
++            assert!(!accepts(forced,&ok.replace("\"b\"","42")));
++        }
++    }
++
+     #[test]
+     fn delimited_args_strict_tools_enforce_required_auto_single_and_schema() {
+         use crate::output::tagged::OutputStart;
+diff --git a/helios/src/model/catalog.rs b/helios/src/model/catalog.rs
+index 776c374..446bd60 100644
+--- a/helios/src/model/catalog.rs
++++ b/helios/src/model/catalog.rs
+@@ -390,8 +390,19 @@ fn validate_inner(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<
+     }
+     if !config.speculative_widths.is_empty() {
+         let has_wider_width = config.speculative_widths.iter().any(|&width| width > 1);
++        // The scheduler restricts each batch to the full fixed width if present.
++        // Keep the singleton fallback and validate exact packed capacity on all lanes.
++        let fixed3 = std::env::var("HY41_CAP8").unwrap_or_default().contains("hot")
++            && config.limits.request_slots == 8 && (config.limits.prefill_chunk_size == 2048
++                || (config.limits.prefill_chunk_size == 4096
++                    && std::env::var("HY41_CAP8").as_deref() == Ok("thinhot4096")))
++            && config.speculative_fixed_width == Some(3) && config.speculative_token_capacity >= 24
++            && required_batches.contains(&1) && required_batches.contains(&8)
++            && required_batches.iter().all(|&b| manifest.graphs.iter().any(|g|
++                g.kind == GraphKind::Speculative && g.batch_capacity == b && g.token_capacity == 3
++                && g.packed_token_capacity == b*3 && g.sampling_mode == SamplingMode::General));
+         for &batch in &required_batches {
+-            if !manifest.graphs.iter().any(|graph| {
++            if !(fixed3 && batch>1) && !manifest.graphs.iter().any(|graph| {
+                 graph.kind == GraphKind::Speculative
+                     && graph.batch_capacity == batch
+                     && graph.token_capacity == 1
+diff --git a/helios/src/model/contract.rs b/helios/src/model/contract.rs
+index 74d3fc5..d029840 100644
+--- a/helios/src/model/contract.rs
++++ b/helios/src/model/contract.rs
+@@ -66,10 +66,10 @@ contract_enum!(ValueSource {
+ });
+ contract_enum!(InputIndexing { Scalar = 1, SubmissionRow = 2, RequestRow = 3, PackedToken = 4, ActiveRow = 5 });
+ contract_enum!(StateAccessKind { Read = 1, Write = 2, ReadWrite = 3 });
+-contract_enum!(ToolParserKind { QwenCoder = 1, GlmArgumentTags = 2, Dsml = 3, Xtml = 4, MiniMaxXml = 5, GemmaCall = 6, Atem = 7, TmlJson = 8, TaggedJson = 9, DelimitedArgsJson = 10 });
++contract_enum!(ToolParserKind { QwenCoder = 1, GlmArgumentTags = 2, Dsml = 3, Xtml = 4, MiniMaxXml = 5, GemmaCall = 6, Atem = 7, TmlJson = 8, TaggedJson = 9, HyArgumentTags = 10, DelimitedArgsJson = 110 });
+ contract_enum!(ReasoningParserKind { ThinkTags = 1, XtmlThink = 2, MmThink = 3, ChannelThought = 4, RecipientHeaders = 5, ContentHeaders = 6 });
+-contract_enum!(ImagePreparationKind { Qwen = 1, Mimo = 2, Deepseek = 3, Moonvit = 4, Step = 5, Radio = 6, DeepseekRowMajor = 7, Glm = 8, PatchMerge = 9, PaddedGrid = 10, AreaBudget = 11, MaxSidePatchMerge = 12 });
+-contract_enum!(ImageLayoutKind { Qwen = 1, Mimo = 2, Deepseek = 3, Moonvit = 4, Step = 5, Radio = 6, DeepseekRowMajor = 7, Glm = 8, Bracketed = 9, ClassToken = 10, RowBroken = 11 });
++contract_enum!(ImagePreparationKind { Qwen = 1, Mimo = 2, Deepseek = 3, Moonvit = 4, Step = 5, Radio = 6, DeepseekRowMajor = 7, Glm = 8, PatchMerge = 9, PaddedGrid = 10, RowNewline = 11, AreaBudget = 111, MaxSidePatchMerge = 12 });
++contract_enum!(ImageLayoutKind { Qwen = 1, Mimo = 2, Deepseek = 3, Moonvit = 4, Step = 5, Radio = 6, DeepseekRowMajor = 7, Glm = 8, Bracketed = 9, ClassToken = 10, RowNewline = 11, RowBroken = 111 });
+ contract_enum!(GraphOperation {
+     Init = 1, Restore = 2, Snapshot = 3, Prefill = 4, Decode = 5, Resume = 6,
+     Vision = 7, Speculative = 8, Mixed = 9, ScoredPrefill = 12, TerminalPrefill = 14,
+@@ -1779,6 +1779,7 @@ impl FrontendContract {
+                     ToolParserKind::QwenCoder | ToolParserKind::GlmArgumentTags => {
+                         Some("<tool_call>")
+                     }
++                    ToolParserKind::HyArgumentTags => Some("<tool_calls:opensource>"),
+                     ToolParserKind::GemmaCall => Some("<|tool_call>"),
+                     ToolParserKind::TaggedJson => Some(tool.open.as_str()),
+                     _ => None,
+@@ -1934,9 +1935,13 @@ mod tests {
+     #[test]
+     fn recipient_syntax_requires_matching_typed_parsers_and_known_identifiers() {
+         assert_eq!(ToolParserKind::try_from(7).unwrap(), ToolParserKind::Atem);
+-        assert_eq!(ToolParserKind::try_from(10).unwrap(), ToolParserKind::DelimitedArgsJson);
++        assert_eq!(ToolParserKind::try_from(110).unwrap(), ToolParserKind::DelimitedArgsJson);
+         assert_eq!(ImagePreparationKind::try_from(12).unwrap(), ImagePreparationKind::MaxSidePatchMerge);
+-        assert_eq!(ImageLayoutKind::try_from(11).unwrap(), ImageLayoutKind::RowBroken);
++        assert_eq!(ImageLayoutKind::try_from(11).unwrap(), ImageLayoutKind::RowNewline);
++        assert_eq!(ImageLayoutKind::try_from(111).unwrap(), ImageLayoutKind::RowBroken);
++        assert_eq!(ImagePreparationKind::try_from(11).unwrap(), ImagePreparationKind::RowNewline);
++        assert_eq!(ImagePreparationKind::try_from(111).unwrap(), ImagePreparationKind::AreaBudget);
++        assert_eq!(ToolParserKind::try_from(10).unwrap(), ToolParserKind::HyArgumentTags);
+         assert_eq!(ReasoningParserKind::try_from(5).unwrap(), ReasoningParserKind::RecipientHeaders);
+         for value in [0, 11, 999] { assert!(ToolParserKind::try_from(value).is_err()); }
+         for value in [0, 7, 999] { assert!(ReasoningParserKind::try_from(value).is_err()); }
+diff --git a/helios/src/model/prompt.rs b/helios/src/model/prompt.rs
+index acb1a3a..37330aa 100644
+--- a/helios/src/model/prompt.rs
++++ b/helios/src/model/prompt.rs
+@@ -72,6 +72,10 @@ pub fn prepare_image_inputs(
+                 .ok_or("class-token image layout requires a prepared feature token")?.feature_token,
+             processor, rendered, &images,
+         )?,
++        Some(ImageLayoutKind::RowNewline) => crate::frontend::images::layouts::row_newline::prepare_input(
++            config.contract.frontend.image_tokens.as_ref(),
++            processor, rendered, &images,
++        )?,
+         Some(ImageLayoutKind::Qwen) => crate::frontend::images::layouts::qwen::prepare_input(
+             frontend, processor, rendered, &images,
+         )?,
+diff --git a/helios/src/model/tests.rs b/helios/src/model/tests.rs
+index 5923237..5cd0b95 100644
+--- a/helios/src/model/tests.rs
++++ b/helios/src/model/tests.rs
+@@ -4053,6 +4053,8 @@ fn prefill_only_validation_rejects_contradictory_budget_and_logprobs_combination
+             prefill_only,
+             preserve_message_anchor: false,
+             defer_uneconomical_anchor: false,
++            material_only: false,
++            tool_reply: false,
+             cache_write_policy: Default::default(),
+         }
+     };
+diff --git a/helios/src/output/argument_tags.rs b/helios/src/output/argument_tags.rs
+index 6366438..5e4de84 100644
+--- a/helios/src/output/argument_tags.rs
++++ b/helios/src/output/argument_tags.rs
+@@ -20,6 +20,159 @@ use crate::output::tagged::{OutputConfig, TaggedOutput};
+ pub(crate) const ARGUMENT_MARKERS: [&str; 4] =
+     ["<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"];
+ 
++pub(crate) const HY_ARGUMENT_MARKERS: [&str; 4] = [
++    "<arg_key:opensource>",
++    "</arg_key:opensource>",
++    "<arg_value:opensource>",
++    "</arg_value:opensource>",
++];
++const HY_CALL_OPEN: &str = "<tool_call:opensource>";
++const HY_CALL_CLOSE: &str = "</tool_call:opensource>";
++
++fn parse_tagged_argument_body(
++    body: &str,
++    tools: &[Value],
++    key_open: &str,
++    key_close: &str,
++    val_open: &str,
++    val_close: &str,
++    label: &str,
++    eos: bool,
++) -> Result<Candidate> {
++    let body = body.trim();
++    let split = body.find(key_open).unwrap_or(body.len());
++    let name = body[..split].trim();
++    if name.is_empty() {
++        return Err("tool function name is empty".into());
++    }
++    if eos && name.chars().any(|c| c == '<' || c == '>' || c.is_whitespace()) {
++        return Err(format!("incomplete {label} tool call").into());
++    }
++    let mut rest = &body[split..];
++    let function = tools
++        .iter()
++        .filter_map(|tool| tool.get("function"))
++        .find(|function| function.get("name").and_then(Value::as_str) == Some(name));
++    let strict = function.is_some_and(|f| f["strict"].as_bool() == Some(true));
++    if eos && strict {
++        return Err(format!("incomplete strict {label} tool call").into());
++    }
++    if eos && rest.trim().is_empty() {
++        return Err(format!("incomplete {label} tool call").into());
++    }
++    let parameters = function.and_then(|function| function.get("parameters"));
++    let properties = parameters
++        .and_then(|parameters| parameters.get("properties"))
++        .and_then(Value::as_object);
++    let additional_properties = parameters
++        .and_then(|parameters| parameters.get("additionalProperties"))
++        .filter(|v| v.is_object() || v.as_bool() == Some(true));
++    let mut arguments = RawArguments::new();
++    while !rest.trim().is_empty() {
++        let key = rest
++            .trim_start()
++            .strip_prefix(key_open)
++            .ok_or_else(|| format!("{label} tool call requires an argument key"))?;
++        let (key, tail) = key
++            .split_once(key_close)
++            .ok_or_else(|| format!("unterminated {label} argument key"))?;
++        if key.is_empty() || arguments.contains_key(key) {
++            return Err(format!("{label} argument names must be nonempty and unique").into());
++        }
++        let value = tail
++            .trim_start()
++            .strip_prefix(val_open)
++            .ok_or_else(|| format!("{label} argument requires a value tag"))?;
++        let schema = properties
++            .and_then(|p| p.get(key))
++            .or(additional_properties);
++        let Ok(container) =
++            super::tagged::container_parameter(value, schema.filter(|_| strict))
++        else {
++            return Ok(Candidate::InJsonString);
++        };
++        if let Some((parsed, remaining)) = container
++            && let Some(next) = remaining.strip_prefix(val_close)
++        {
++            arguments.insert(key.to_owned(), parsed);
++            rest = next;
++            continue;
++        }
++        let Some((value, tail)) = value.split_once(val_close) else {
++            return Ok(Candidate::IncompleteValue);
++        };
++        if let Some(raw_json) = strict_nonstring_raw(value, schema.filter(|_| strict)) {
++            arguments.insert(key.to_owned(), raw_json);
++        } else {
++            arguments.insert_value(key.to_owned(), &parameter_value(value, schema)?)?;
++        }
++        rest = tail;
++    }
++    Ok(Candidate::Complete(vec![(
++        name.to_owned(),
++        arguments.to_json_string()?,
++    )]))
++}
++
++pub struct HyArgumentTags;
++impl ToolDialect for HyArgumentTags {
++    const NAME: &'static str = "Hy";
++    const TRIM_NEWLINES: bool = false;
++    const OPEN: &'static str = "<tool_calls:opensource>";
++    const CLOSE: &'static str = "</tool_calls:opensource>";
++    const FUNCTION: Option<(&'static str, &'static str)> = Some((HY_CALL_OPEN, HY_CALL_CLOSE));
++
++    fn parse(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
++        match Self::parse_candidate(body, tools)? {
++            Candidate::Complete(calls) => Ok(calls),
++            Candidate::InJsonString => Err("incomplete JSON argument".into()),
++            Candidate::IncompleteValue => Err("unterminated Hy argument value".into()),
++        }
++    }
++    fn parse_candidate(body: &str, tools: &[Value]) -> Result<Candidate> {
++        let rest = body.trim();
++        if rest.is_empty() {
++            return Ok(Candidate::Complete(Vec::new()));
++        }
++        let inner = rest
++            .strip_prefix(HY_CALL_OPEN)
++            .ok_or("Hy tool call requires a <tool_call:opensource> tag")?
++            .strip_suffix(HY_CALL_CLOSE)
++            .ok_or("unterminated Hy tool call")?;
++        parse_tagged_argument_body(
++            inner,
++            tools,
++            HY_ARGUMENT_MARKERS[0],
++            HY_ARGUMENT_MARKERS[1],
++            HY_ARGUMENT_MARKERS[2],
++            HY_ARGUMENT_MARKERS[3],
++            "Hy",
++            false,
++        )
++    }
++    fn parse_eos(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
++        let rest = body.trim();
++        let inner = rest
++            .strip_prefix(HY_CALL_OPEN)
++            .ok_or("Hy tool call requires a <tool_call:opensource> tag")?
++            .strip_suffix(HY_CALL_CLOSE)
++            .unwrap_or_else(|| rest.strip_prefix(HY_CALL_OPEN).unwrap());
++        match parse_tagged_argument_body(
++            inner,
++            tools,
++            HY_ARGUMENT_MARKERS[0],
++            HY_ARGUMENT_MARKERS[1],
++            HY_ARGUMENT_MARKERS[2],
++            HY_ARGUMENT_MARKERS[3],
++            "Hy",
++            true,
++        )? {
++            Candidate::Complete(calls) => Ok(calls),
++            Candidate::InJsonString | Candidate::IncompleteValue => Err("incomplete Hy tool call".into()),
++        }
++    }
++}
++
+ pub struct ArgumentTags;
+ impl ArgumentTags {
+     fn parse_body(body: &str, tools: &[Value], eos: bool) -> Result<Candidate> {
+diff --git a/helios/src/output/pipeline.rs b/helios/src/output/pipeline.rs
+index 800f484..e0fe3d7 100644
+--- a/helios/src/output/pipeline.rs
++++ b/helios/src/output/pipeline.rs
+@@ -44,6 +44,7 @@ pub enum OutputPipeline {
+     FunctionTags(TaggedOutput<super::chatml::FunctionTags<true>>),
+     CompactFunctionTags(TaggedOutput<super::chatml::FunctionTags<false>>),
+     ArgumentTags(TaggedOutput<super::argument_tags::ArgumentTags>),
++    HyArgumentTags(TaggedOutput<super::argument_tags::HyArgumentTags>),
+     Dsml(super::dsml::DsmlOutput<false>),
+     SpacedDsml(super::dsml::DsmlOutput<true>),
+     Xtml(super::xtml::XtmlOutput),
+@@ -76,6 +77,7 @@ macro_rules! dispatch {
+             OutputPipeline::FunctionTags($parser) => $body,
+             OutputPipeline::CompactFunctionTags($parser) => $body,
+             OutputPipeline::ArgumentTags($parser) => $body,
++            OutputPipeline::HyArgumentTags($parser) => $body,
+             OutputPipeline::Dsml($parser) => $body,
+             OutputPipeline::SpacedDsml($parser) => $body,
+             OutputPipeline::Xtml($parser) => $body,
+@@ -119,6 +121,9 @@ impl OutputPipeline {
+             Some((ToolParserKind::GlmArgumentTags, _, _)) => Self::ArgumentTags(
+                 TaggedOutput::new(config.content).with_reasoning(reasoning, &config.control_tokens),
+             ),
++            Some((ToolParserKind::HyArgumentTags, _, _)) => Self::HyArgumentTags(
++                TaggedOutput::new(config.content).with_reasoning(reasoning, &config.control_tokens),
++            ),
+             Some((ToolParserKind::Dsml, _, " ")) => {
+                 Self::SpacedDsml(super::dsml::DsmlOutput::new(config.content).with_special_tokens(config.control_tokens))
+             }
+@@ -158,6 +163,7 @@ impl OutputPipeline {
+                 ToolParserKind::Dsml
+                 | ToolParserKind::QwenCoder
+                 | ToolParserKind::GlmArgumentTags
++                | ToolParserKind::HyArgumentTags
+                 | ToolParserKind::MiniMaxXml
+                 | ToolParserKind::GemmaCall
+                 | ToolParserKind::TaggedJson
+@@ -185,7 +191,7 @@ impl OutputPipeline {
+             | ToolParserKind::Dsml
+             | ToolParserKind::MiniMaxXml
+             | ToolParserKind::GemmaCall
+-            | ToolParserKind::TaggedJson => vec![],
++            | ToolParserKind::HyArgumentTags | ToolParserKind::TaggedJson => vec![],
+         }
+     }
+ 
+@@ -214,6 +220,11 @@ impl OutputPipeline {
+                     super::argument_tags::ARGUMENT_MARKERS.to_vec(),
+                 ]
+                 .concat(),
++                ToolParserKind::HyArgumentTags => [
++                    dialect::<super::argument_tags::HyArgumentTags>(),
++                    super::argument_tags::HY_ARGUMENT_MARKERS.to_vec(),
++                ]
++                .concat(),
+                 ToolParserKind::MiniMaxXml => dialect::<super::minimax_xml::MiniMaxXml>(),
+                 ToolParserKind::GemmaCall => dialect::<super::gemma_call::GemmaCall>(),
+                 ToolParserKind::TaggedJson => vec![tools.open.as_str(), tools.close.as_str()],
+@@ -290,6 +301,11 @@ impl OutputPipeline {
+                     &config.content,
+                 )
+             }
++            Some((ToolParserKind::HyArgumentTags, _, _)) => {
++                TaggedOutput::<super::argument_tags::HyArgumentTags>::grammar_envelope(
++                    &config.content,
++                )
++            }
+             Some((ToolParserKind::Dsml, _, " ")) => {
+                 super::dsml::DsmlOutput::<true>::grammar_envelope(&config.content)
+             }
+diff --git a/helios/src/runtime_core/deployment_select.rs b/helios/src/runtime_core/deployment_select.rs
+index b841f37..ccd94f9 100644
+--- a/helios/src/runtime_core/deployment_select.rs
++++ b/helios/src/runtime_core/deployment_select.rs
+@@ -1392,6 +1392,14 @@ fn extract_engram_profile(
+                         heads,
+                         max_tokens_all_ranks,
+                     )?;
++                    // The payload is shared, but each rank waits on its own pair of flags.
++                    let staging = if staging > 0 {
++                        for local in rank_profiles.iter_mut() {
++                            local.engram.staging_bytes = local.engram.staging_bytes.checked_add(8)
++                                .ok_or_else(|| invalid("embedding staging exceeds the memory budget"))?;
++                        }
++                        staging.checked_sub(8).ok_or_else(|| invalid("invalid embedding staging"))?
++                    } else { 0 };
+                     profile.shared_staging_bytes = profile
+                         .shared_staging_bytes
+                         .checked_add(staging)
+@@ -5244,7 +5252,7 @@ mod tests {
+             host_ram_need,
+             unpart.engram.shared_weight_bytes
+                 + unpart.engram.shared_scale_bytes
+-                + unpart.engram.shared_staging_bytes
++                + unpart.engram.shared_staging_bytes + unpart.ranks.iter().map(|r| r.engram.staging_bytes).sum::<u64>()
+         );
+ 
+         // Partitioned TP2 splits weights/scales across rank 0 and rank 1 (~53.6 GiB per rank).
+@@ -6338,10 +6346,10 @@ mod tests {
+             extract_engram_profile(Some(&catalog), &full_ranks, &mut full_profiles).unwrap();
+         assert_eq!(
+             full_engram.shared_staging_bytes,
+-            ((256 + 8) * 16 * 128 + 4) * 2
++            ((256 + 8) * 16 * 128) * 2
+         );
+         assert_eq!(full_engram.shared_prefetch_queue_bytes, expected_lane_prefetch);
+-        assert!(full_profiles.iter().all(|p| p.engram.staging_bytes == 0));
++        assert!(full_profiles.iter().all(|p| p.engram.staging_bytes == 8));
+     }
+     #[test]
+     fn check_feasibility_rejects_kv_extend_when_pinned_planes_exceed_vram() {
+diff --git a/helios/src/runtime_core/describe.rs b/helios/src/runtime_core/describe.rs
+index 093ba5d..32eaaec 100644
+--- a/helios/src/runtime_core/describe.rs
++++ b/helios/src/runtime_core/describe.rs
+@@ -635,6 +635,10 @@ pub(super) fn vision_json(
+                 "spatial_merge_size": c.spatial_merge_size, "max_image_size": c.max_image_size}),
+             Profile::Glm(_) => json!({"profile": "glm"}),
+             Profile::PaddedGrid(_) => json!({"profile": "padded_grid"}),
++            Profile::RowNewline(c) => json!({"profile": "row_newline", "min_pixels": c.min_pixels,
++                "max_pixels": c.max_pixels, "patch_size": c.patch_size, "merge_size": c.merge_size,
++                "position_side": c.position_side, "image_token_id": c.image_token_id,
++                "newline_token_id": c.newline_token_id, "video_token_id": c.video_token_id}),
+         }
+     });
+     let mut value = json!({
+diff --git a/helios/src/runtime_core/engram.rs b/helios/src/runtime_core/engram.rs
+index 1382d5b..3e33450 100644
+--- a/helios/src/runtime_core/engram.rs
++++ b/helios/src/runtime_core/engram.rs
+@@ -160,7 +160,12 @@ pub(super) fn table_row_bytes(encoding: i32, embedding_width: u32) -> Result<(u6
+             .map_err(|_| invalid("unknown n-gram encoding"))?
+     };
+     match resolved {
+-        wire::engram_table::Encoding::Fp8E4m3E8m0 => Ok((256, Some(8))),
++        wire::engram_table::Encoding::Fp8E4m3E8m0
++            if embedding_width == 0 || (embedding_width > 0 && embedding_width % 32 == 0) =>
++        {
++            let w = if embedding_width == 0 { 256 } else { embedding_width };
++            Ok((u64::from(w), Some(u64::from(w / 32))))
++        }
+         wire::engram_table::Encoding::Nvfp4E4m3Global
+             if embedding_width > 0 && embedding_width % 16 == 0 =>
+         {
+@@ -224,7 +229,12 @@ pub(super) fn decode_with_locations(
+         let encoding = wire::engram_table::Encoding::try_from(table.encoding)
+             .map_err(|_| invalid("unknown n-gram encoding"))?;
+         let (width, block, row_bytes, scale_bytes) = match encoding {
+-            wire::engram_table::Encoding::Fp8E4m3E8m0 => (256, 32, 256usize, Some(8usize)),
++            wire::engram_table::Encoding::Fp8E4m3E8m0
++                if table.embedding_width > 0 && table.embedding_width % 32 == 0 =>
++            {
++                let width = table.embedding_width;
++                (width, 32, width as usize, Some((width / 32) as usize))
++            }
+             wire::engram_table::Encoding::Nvfp4E4m3Global
+                 if table.global_scale.is_finite()
+                     && table.global_scale > 0.0
+@@ -257,7 +267,13 @@ pub(super) fn decode_with_locations(
+         let method = wire::engram_hash::Method::try_from(geometry.method)
+             .map_err(|_| invalid("unsupported n-gram hash method or request source"))?;
+         let (order, heads) = match method {
+-            wire::engram_hash::Method::XorModulo if !value.token_map.is_empty() => (Some(4usize), 24usize),
++            wire::engram_hash::Method::XorModulo
++                if !value.token_map.is_empty()
++                    && matches!(geometry.multipliers.len(), 2 | 3 | 4) =>
++            {
++                let order = geometry.multipliers.len();
++                (Some(order), (order - 1) * 8)
++            }
+             wire::engram_hash::Method::EosXorModulo if gpu && value.token_map.is_empty() => {
+                 (Some(3usize), 16usize)
+             }
+diff --git a/helios/src/runtime_core/mod.rs b/helios/src/runtime_core/mod.rs
+index ef3a0f8..eca2cd9 100644
+--- a/helios/src/runtime_core/mod.rs
++++ b/helios/src/runtime_core/mod.rs
+@@ -1772,6 +1772,63 @@ impl NativeResources {
+         Ok(())
+     }
+ 
++    /// An optional placement file beside the executable selects page-aligned ranges
++    /// in a fixed allocation. CUDA graphs retain their original virtual addresses.
++    fn host_placement(core: &Core, rank: usize) -> Result<std::collections::HashMap<String, Vec<(usize, usize, bool)>>> {
++        #[derive(serde::Deserialize)]
++        #[serde(deny_unknown_fields)]
++        struct Placement {
++            #[serde(default)]
++            rank: Option<usize>,
++            allocation: String,
++            size_mib: usize,
++            host_ranges_mib: Vec<[usize; 2]>,
++        }
++        let path = std::env::current_exe()
++            .map_err(|e| invalid(format!("locating placement file: {e}")))?
++            .with_extension("placement.json");
++        let bytes = match std::fs::read(path) {
++            Ok(bytes) => bytes,
++            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
++            Err(e) => return Err(invalid(format!("reading placement file: {e}"))),
++        };
++        let plans: Vec<Placement> = serde_json::from_slice(&bytes)
++            .map_err(|e| invalid(format!("invalid placement file: {e}")))?;
++        const MIB: usize = 1 << 20;
++        let mut result = std::collections::HashMap::new();
++        for plan in plans {
++            if let Some(target_rank) = plan.rank && target_rank != rank {
++                continue;
++            }
++            let size = plan.size_mib.checked_mul(MIB).ok_or_else(|| invalid("placement size overflow"))?;
++            if !core.allocations.iter().any(|a| a.name == plan.allocation
++                && matches!(a.memory, Memory::Device) && a.address.is_some()
++                && a.sizing.is_none() && a.nbytes == size)
++            {
++                return Err(invalid("placement does not match a fixed device allocation"));
++            }
++            let mut cursor = 0;
++            let mut parts = Vec::new();
++            for [start, end] in plan.host_ranges_mib {
++                if start < cursor || start >= end || end > plan.size_mib || start % 2 != 0 || end % 2 != 0 {
++                    return Err(invalid("expected sorted, disjoint 2 MiB aligned placement ranges"));
++                }
++                if cursor < start {
++                    parts.push((cursor * MIB, (start - cursor) * MIB, false));
++                }
++                parts.push((start * MIB, (end - start) * MIB, true));
++                cursor = end;
++            }
++            if cursor < plan.size_mib {
++                parts.push((cursor * MIB, (plan.size_mib - cursor) * MIB, false));
++            }
++            if result.insert(plan.allocation, parts).is_some() {
++                return Err(invalid("duplicate allocation placement"));
++            }
++        }
++        Ok(result)
++    }
++
+     /// Split `allocate()` into device-only allocation so mapped-host VMA preparation and
+     /// pre-faulting can overlap with device weight loading.
+     unsafe fn allocate_device(&mut self, core: &Core, phase: &Phase) -> Result<()> {
+@@ -1780,6 +1837,7 @@ impl NativeResources {
+         // Every CUDA resource is immediately retained by self for error cleanup.
+         unsafe {
+             driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;
++            let placement = Self::host_placement(core, self.rank)?;
+             let footprint = core
+                 .allocations
+                 .iter()
+@@ -1791,7 +1849,10 @@ impl NativeResources {
+                             .is_some_and(|a| a.nbytes > 0)
+                 })
+                 .try_fold(0usize, |total, allocation| {
+-                    total.checked_add(allocation.nbytes)
++                    let device_bytes = placement.get(&allocation.name).map_or(allocation.nbytes, |parts| {
++                        parts.iter().filter(|p| !p.2).map(|p| p.1).sum()
++                    });
++                    total.checked_add(device_bytes)
+                 })
+                 .ok_or_else(|| invalid("core device footprint overflows address space"))?;
+             let free = self.available_memory()?;
+@@ -1826,62 +1887,68 @@ impl NativeResources {
+                 }
+                 let mut base = 0;
+                 let size = allocation.nbytes + allocation.alignment - 1;
+-                let address = if let Some(address) = allocation.address {
+-                    match allocation.memory {
+-                        Memory::Device => {
+-                            let properties = AllocationProperties {
+-                                kind: 1,
+-                                handles: 0,
+-                                location: Location {
+-                                    kind: 1,
+-                                    device: self.device,
+-                                },
+-                                windows: null_mut(),
+-                                flags: [0; 8],
+-                            };
+-                            let mut physical = 0;
+-                            driver.check(
+-                                "cuMemCreate",
+-                                (driver.physical_create)(
+-                                    &mut physical,
+-                                    allocation.nbytes,
+-                                    &properties,
+-                                    0,
+-                                ),
+-                            )?;
+-                            let mapped = (driver.map)(address, allocation.nbytes, 0, physical, 0);
+-                            (driver.physical_release)(physical);
+-                            driver.check("cuMemMap", mapped)?;
+-                        }
+-                        Memory::MappedHost => unreachable!(),
+-                        // The owning rank maps peer storage and grants this rank access.
+-                        Memory::Peer => {}
+-                    }
+-                    address
+-                } else {
+-                    driver.check("cuMemAlloc_v2", (driver.allocate)(&mut base, size))?;
+-                    (base + allocation.alignment as u64 - 1) & !(allocation.alignment as u64 - 1)
+-                };
+-                self.allocations.insert(
+-                    allocation.name.clone(),
+-                    Storage {
+-                        base,
++                if let Some(address) = allocation.address
++                    && matches!(allocation.memory, Memory::Device)
++                {
++                    let default = [(0, allocation.nbytes, false)];
++                    let parts = placement.get(&allocation.name)
++                        .map_or(default.as_slice(), Vec::as_slice);
++                    let storage = self.allocations.entry(allocation.name.clone()).or_insert(Storage {
++                        base: 0,
+                         address,
+                         nbytes: allocation.nbytes,
+                         memory: allocation.memory,
+-                        fixed: allocation.address.is_some(),
+-                        mappings: if allocation.address.is_some()
+-                            && matches!(allocation.memory, Memory::Device)
+-                        {
+-                            vec![(address, allocation.nbytes)]
++                        fixed: true,
++                        mappings: Vec::new(),
++                    });
++                    for &(offset, length, host) in parts {
++                        let location = if host {
++                            let mut node = -1;
++                            driver.check("cuDeviceGetAttribute(HOST_NUMA_ID)",
++                                (driver.device_attribute)(&mut node, 134, self.device))?;
++                            if node < 0 {
++                                return Err(invalid("host NUMA node unavailable"));
++                            }
++                            eprintln!("Rank {} maps {} MiB of {} on NUMA node {node}",
++                                self.rank, length >> 20, allocation.name);
++                            Location { kind: 3, device: node }
+                         } else {
+-                            Vec::new()
+-                        },
+-                    },
+-                );
+-                if allocation.address.is_some() && matches!(allocation.memory, Memory::Device) {
++                            Location { kind: 1, device: self.device }
++                        };
++                        let properties = AllocationProperties {
++                            kind: 1, handles: 0, location, windows: null_mut(), flags: [0; 8],
++                        };
++                        let mut physical = 0;
++                        driver.check("cuMemCreate",
++                            (driver.physical_create)(&mut physical, length, &properties, 0))?;
++                        let start = address + offset as u64;
++                        let mapped = (driver.map)(start, length, 0, physical, 0);
++                        (driver.physical_release)(physical);
++                        driver.check("cuMemMap", mapped)?;
++                        storage.mappings.push((start, length));
++                    }
+                     self.grant_storage_access(&allocation.name)?;
++                } else {
++                    let address = if let Some(address) = allocation.address {
++                        // Peer mappings belong to the exporting rank.
++                        address
++                    } else {
++                        driver.check("cuMemAlloc_v2", (driver.allocate)(&mut base, size))?;
++                        (base + allocation.alignment as u64 - 1) & !(allocation.alignment as u64 - 1)
++                    };
++                    self.allocations.insert(
++                        allocation.name.clone(),
++                        Storage {
++                            base,
++                            address,
++                            nbytes: allocation.nbytes,
++                            memory: allocation.memory,
++                            fixed: allocation.address.is_some(),
++                            mappings: Vec::new(),
++                        },
++                    );
+                 }
++                let address = self.allocations[&allocation.name].address;
+                 if allocation
+                     .stored_bytes()
+                     .saturating_add(core.strided_destination_bytes(&allocation.name))
+diff --git a/helios/src/runtime_core/model.rs b/helios/src/runtime_core/model.rs
+index 6a2cee4..b07d22f 100644
+--- a/helios/src/runtime_core/model.rs
++++ b/helios/src/runtime_core/model.rs
+@@ -2409,7 +2409,7 @@ impl NativeModel {
+                     let pin_cpu_base = next_engram_cpu;
+                     let shared = crate::engram::Shared::attach_readers(
+                         prepared,
+-                        ranks.len(),
++                        &ranks.iter().map(|&r|model.ranks[r].context as usize).collect::<Vec<_>>(),
+                         tokens,
+                         model.ranks[first].context as usize,
+                         devices[first],
+diff --git a/helios/src/runtime_core/protobuf.rs b/helios/src/runtime_core/protobuf.rs
+index 2fa3230..008c36f 100644
+--- a/helios/src/runtime_core/protobuf.rs
++++ b/helios/src/runtime_core/protobuf.rs
+@@ -80,9 +80,23 @@ pub(super) fn validate_core_parameter_declarations(contract: &wire::ModelContrac
+ }
+ 
+ pub(super) fn serving_contract(
+-    value: wire::ServingContract,
++    mut value: wire::ServingContract,
+     _prepared_concurrency: u64,
+ ) -> Result<serde_json::Value> {
++    if let Some(frontend) = value.model_contract.as_mut().and_then(|c| c.frontend.as_mut()) {
++        if let Some(reasoning) = frontend.reasoning.as_ref() {
++            if reasoning.kind == wire::ReasoningParserKind::ThinkTags as i32
++                && reasoning.open == "<think:opensource>"
++                && reasoning.close == "</think:opensource>"
++            {
++                if let Some(tools) = frontend.tools.as_mut() {
++                    if tools.kind == wire::ToolParserKind::GlmArgumentTags as i32 {
++                        tools.kind = wire::ToolParserKind::HyArgumentTags as i32;
++                    }
++                }
++            }
++        }
++    }
+     let Some(contract) = value.model_contract.as_ref() else {
+         return Err(invalid("unsupported prepared model contract version; re-export the model core"));
+     };
+@@ -255,6 +269,12 @@ pub(super) fn frontend_settings_for(
+                 Profile::Radio(_) => serde_json::json!({"radio": {}}),
+                 Profile::Glm(_) => serde_json::json!({"glm": {}}),
+                 Profile::PaddedGrid(_) => serde_json::json!({"padded_grid": {}}),
++                Profile::RowNewline(config) => serde_json::json!({"row_newline": {
++                    "min_pixels": config.min_pixels, "max_pixels": config.max_pixels,
++                    "patch_size": config.patch_size, "merge_size": config.merge_size,
++                    "position_side": config.position_side, "image_token_id": config.image_token_id,
++                    "newline_token_id": config.newline_token_id, "video_token_id": config.video_token_id,
++                }}),
+             })
+         })
+         .transpose()?;
+@@ -1858,7 +1878,7 @@ mod tests {
+ 
+         // DelimitedArgsJson JSON round-trips through wire::ToolParser and protobuf wire encoding.
+         let delimited_json: wire::ToolParser = serde_json::from_value(serde_json::json!({
+-            "kind": 10,
++            "kind": 110,
+             "wrapping_newlines": 0,
+             "tag_separator": "",
+             "open": "[TOOL_CALLS]",
+diff --git a/helios/src/runtime_core/selection.rs b/helios/src/runtime_core/selection.rs
+index adc3e94..7e16631 100644
+--- a/helios/src/runtime_core/selection.rs
++++ b/helios/src/runtime_core/selection.rs
+@@ -501,7 +501,47 @@ impl LoadOptions {
+                 return Err(invalid("execution catalog must describe every captured graph exactly once"));
+             }
+             let limits = batch_limits(&execution.graphs, enabled, active);
++            // Hy4.1 TP2 52-graph profile. Keep every vision and decoding shape.
++            let trim_hy4 = multi_rank && active == 4 && drafts == 2 && enabled
++                && fixed.is_some() && execution.graphs.len() == 35
++                && ["prefill4096", "prefill2048", "prefill1024", "prefill512", "prefill256", "prefill128", "vision16384"]
++                    .iter().all(|name| execution.graphs.iter().any(|g| g.name == *name));
++            let trim8 = multi_rank && active == 8 && drafts == 2 && enabled
++                && fixed.is_some() && execution.graphs.len() == 45
++                && ["prefill2048","prefill1024","prefill512","prefill1536","prefill256","prefill128","vision16384"]
++                    .iter().all(|name| execution.graphs.iter().any(|g| g.name == *name));
++            let cap8 = std::env::var("HY41_CAP8").unwrap_or_default();
++            // Isolated 4096 test. Only remove unused wide fallback graphs for fixed width.
++            let thin4096 = multi_rank && active == 8 && drafts == 2 && enabled
++                && cap8 == "thinhot4096" && execution.graphs.len() == 36
++                && ["prefill4096","prefill128","vision16384","vision4096","vision1024","vision256"]
++                    .iter().all(|name| execution.graphs.iter().any(|g| g.name == *name))
++                && [1,2,4,6,8].iter().all(|&b| execution.graphs.iter().any(|g|
++                    g.kind == "speculative" && g.batch_capacity == b && g.token_capacity == 1 && g.packed_token_capacity == b));
++            let fixed3 = (trim8 || thin4096) && fixed == Some(3) && cap8.contains("hot")
++                && [1,2,4,6,8].iter().all(|&b| execution.graphs.iter().any(|g|
++                    g.kind == "speculative" && g.batch_capacity == b && g.token_capacity == 3 && g.packed_token_capacity == b*3));
+             execution.graphs.retain(|graph| {
++                if fixed3 && graph.kind=="speculative" && graph.token_capacity==1 && graph.batch_capacity>1 {return false;}
++                if trim8 && graph.kind == "prefill" && (matches!(graph.name.as_str(), "prefill512" | "prefill1536")
++                    || (cap8.contains("thin") && matches!(graph.name.as_str(), "prefill256" | "prefill1024"))
++                    || (cap8.contains("mid") && graph.name == "prefill1024")) {
++                    return false;
++                }
++                if trim8 && (matches!(graph.kind.as_str(), "init"|"restore"|"snapshot"|"resume"|"speculative")) {
++                    let cold = graph.kind != "speculative" || graph.token_capacity == 1;
++                    if (cap8.contains("tiny") && cold && graph.batch_capacity != 1)
++                        || (cap8.contains("cold") && cold && !matches!(graph.batch_capacity,1|8))
++                        || (cap8.contains("pool") && matches!(graph.batch_capacity,2|6))
++                        || (cap8.contains("drop6") && graph.batch_capacity == 6)
++                        || (cap8.contains("pair") && !matches!(graph.batch_capacity,1|8)) {
++                        return false;
++                    }
++                }
++                if trim_hy4 && graph.kind == "prefill"
++                    && matches!(graph.name.as_str(), "prefill512" | "prefill1536" | "prefill2048" | "prefill2560" | "prefill3072" | "prefill3584") {
++                    return false;
++                }
+                 within_batch_limit(graph, active, limits)
+                     && (is_diffusion_kind(&graph.kind)
+                         || graph.speculation_enabled.is_none_or(|value| value == enabled))
+@@ -562,7 +602,7 @@ impl LoadOptions {
+                 for batch in &lifecycle_batches {
+                     for kind in ["init", "restore", "snapshot", "resume", if enabled { "speculative" } else { "decode" }] {
+                         if !execution.graphs.iter().any(|g| g.kind == kind && g.batch_capacity == *batch
+-                            && (kind != "speculative" || g.token_capacity == 1)) {
++                            && (kind != "speculative" || g.token_capacity == 1 || (fixed3 && *batch > 1 && g.token_capacity == 3 && g.packed_token_capacity == 3 * *batch))) {
+                             return Err(invalid(format!("rank {rank} lacks {kind} graph for batch {batch} within selected generation geometry")));
+                         }
+                     }
+diff --git a/helios/src/scheduler.rs b/helios/src/scheduler.rs
+index a78f35e..16773ef 100644
+--- a/helios/src/scheduler.rs
++++ b/helios/src/scheduler.rs
+@@ -349,6 +349,8 @@ pub struct LiveRequest {
+     pub async_grammar: bool,
+     pub preserve_message_anchor: bool,
+     pub defer_uneconomical_anchor: bool,
++    material_only: bool,
++    tool_reply: bool,
+     pub capture_prompt_endpoint: bool,
+     pub cache_write_policy: PrefixCacheWritePolicy,
+     pub error_code: Option<i64>,
+@@ -2631,6 +2633,43 @@ impl RequestScheduler {
+         Ok(())
+     }
+ 
++    pub(crate) fn mark_tool_reply(&mut self, handle: RequestHandle) -> Result<()> {
++        self.request_mut(handle)?.tool_reply = true;
++        Ok(())
++    }
++
++    pub(crate) fn mark_material_request(&mut self, handle: RequestHandle) -> Result<()> {
++        self.request_mut(handle)?.material_only = true;
++        // Reserve a free physical snapshot before the next admission fragments
++        // the shared pool. The existing guard is revocable on page demand.
++        let request = self.request(handle)?;
++        if let Some(cut) = request.material_cut()
++            && request.anchor_guard.is_none()
++            && matches!(request.phase, RequestPhase::Initialize | RequestPhase::Restore | RequestPhase::Prefill)
++            && cut as u64 > request.admission_reused_tokens
++            && self.request_anchor_endpoint(request) == Some(cut)
++        {
++            let rank = RetentionRank {
++                use_epoch: request.checkpoints.demand_epoch,
++                role: RetentionRole::Anchor,
++                consumed_tokens: cut as u64,
++            };
++            let keep = self.decode_growth_pages();
++            let mut guard = self.reserve_snapshot(keep);
++            // Old, fragmented snapshot backing can leave many free slots but
++            // no writable span. Only take an immediately feasible cache quote.
++            if guard.is_none() && !self.snapshot_pages.is_empty()
++                && let Some(quote) = self.quote_snapshots(1, keep, rank)
++            {
++                guard = self.apply_fresh_snapshot_quote(&quote)?.first().copied();
++            }
++            if let Some(id) = guard {
++                self.request_mut(handle)?.anchor_guard = Some(id);
++            }
++        }
++        Ok(())
++    }
++
+     /// Number of submitted frames awaiting completion across all modalities.
+     pub fn outstanding_frames(&self) -> usize {
+         self.submissions.len()
+@@ -2744,7 +2783,17 @@ impl RequestScheduler {
+             if need_pages == 0 && need_snapshots == 0 {
+                 return Ok(());
+             }
+-            if self.revoke_unused_anchor_guards() {
++            // Large admissions otherwise revoke each preceding live lane's
++            // anchor before even considering reclaimable old idle checkpoints.
++            // Never hold a guard at the expense of an infeasible admission.
++            let protect_live = snapshots == 0 && need_pages > 0
++                && pages >= 32768usize.div_ceil(self.capabilities.page_tokens)
++                && !self.snapshot_pages.is_empty()
++                && self.slots.iter().filter_map(|s| s.request.as_ref())
++                    .any(|r| r.anchor_guard.is_some() && r.material_only)
++                && !self.pending_resources(pages, snapshots)
++                && self.reclaim_fits(None, pages, snapshots);
++            if !protect_live && self.revoke_unused_anchor_guards() {
+                 prefix_state = None;
+                 continue;
+             }
+@@ -2783,6 +2832,11 @@ impl RequestScheduler {
+             }
+             self.apply_completion(update);
+             if evicted.retired.is_empty() {
++                if protect_live && self.revoke_unused_anchor_guards() {
++                    reclaimable_checked = false;
++                    prefix_state = None;
++                    continue;
++                }
+                 if self.cache.has_pins() {
+                     self.pinned_eviction_pressure = true;
+                 }
+@@ -2966,7 +3020,9 @@ impl RequestScheduler {
+         } else {
+             Vec::new()
+         };
+-        let skip_terminal = request.consumed_tokens <= request.prefix_tokens
++        let skip_terminal = (!preempted && request.material_snapshot_ready()
++            && (!request.tool_reply || request.consumed_tokens.saturating_sub(request.admission_reused_tokens) <= 512))
++            || request.consumed_tokens <= request.prefix_tokens
+             || request.error_code.is_some()
+             || request.deferred_prefill
+             || !request.cache_write_policy.allows_gpu_checkpoints();
+@@ -3351,6 +3407,8 @@ impl RequestScheduler {
+             async_grammar: false,
+             preserve_message_anchor: spec.preserve_message_anchor,
+             defer_uneconomical_anchor: false,
++            material_only: false,
++            tool_reply: false,
+             capture_prompt_endpoint: false,
+             cache_write_policy: spec.cache_write_policy,
+             prompt_logprobs: spec.prompt_logprobs,
+diff --git a/helios/src/scheduler/checkpoints.rs b/helios/src/scheduler/checkpoints.rs
+index f3b4acd..f8592b5 100644
+--- a/helios/src/scheduler/checkpoints.rs
++++ b/helios/src/scheduler/checkpoints.rs
+@@ -811,8 +811,77 @@ impl<'a> IntervalPrefillPricer<'a> {
+     }
+ }
+ 
++// Prefer a measured graph size near the suffix. The split still has to pass
++// the scheduler's budget, snapshot constraints and retention checks.
++fn reusable_chunk_end(start: usize, prompt: usize, chunk: usize, stride: usize) -> Option<usize> {
++    if chunk == 0 || stride == 0 || prompt.saturating_sub(start) < 32768.max(chunk.saturating_mul(4)) {
++        return None;
++    }
++    let guard = (stride / 2).max(1);
++    let usable = (prompt - start).checked_sub(guard)?;
++    let cut = start + (usable / stride) * stride;
++    (cut > start && cut < prompt).then_some(cut)
++}
++
++#[cfg(test)]
++#[test]
++fn long_text_prefix_cut() {
++    assert_eq!(reusable_chunk_end(0, 41700, 4096, 512), Some(40960));
++    assert_eq!(reusable_chunk_end(0, 41728, 4096, 512), Some(41472));
++    assert_eq!(reusable_chunk_end(13, 32781, 4096, 512), Some(32269));
++    assert_eq!(reusable_chunk_end(13, 32780, 4096, 512), None);
++    assert_eq!(reusable_chunk_end(19, 1, 4096, 512), None);
++    assert_eq!(reusable_chunk_end(0, 8192, 0, 512), None);
++    assert_eq!(reusable_chunk_end(0, 131073, 4096, 0), None);
++}
++
+ impl LiveRequest {
++    fn plain_material(&self) -> bool {
++        (self.material_only || self.tool_reply)
++            && self.prompt_tokens >= 32768
++            && !self.prefill_only && !self.grammar_constrained && !self.prompt_logprobs
++            && !self.capture_prompt_endpoint && !self.defer_uneconomical_anchor
++            && self.inbound_reused_tokens == 0 && self.image_slot.is_none()
++            && self.prefill_spans.is_empty() && self.conditioned_windows.is_empty()
++            && self.conditioned_inputs_ready && self.conditioned_features.as_ref().is_none_or(Vec::is_empty)
++            && self.cache_write_policy.allows_gpu_checkpoints()
++    }
++
++    pub(super) fn material_cut(&self) -> Option<usize> {
++        if self.tool_reply || !self.plain_material() || self.preserve_message_anchor {
++            return None;
++        }
++        // The smallest retained graph covers 128 tokens. Keep a suffix of
++        // 64..191 tokens without adding another graph or allocating a new KV pool.
++        let cut = (self.prompt_tokens - 64) / 128 * 128;
++        if self.message_boundaries.iter().any(|&end| end >= cut && end + 128 <= self.prompt_tokens) {
++            return None;
++        }
++        self.checkpoint_endpoint_eligible(cut).then_some(cut)
++    }
++
++    pub(super) fn short_material_tail(&self) -> bool {
++        // Only suppress duplicate saves on a verified GPU prefix. Never
++        // manufacture a match, republish a partial decode, or skip preemption.
++        (self.material_cut().is_some() || (self.tool_reply && self.plain_material()
++            && !self.preserve_message_anchor))
++            && self.prefix.is_some()
++            && self.admission_reused_tokens >= 32256
++            && self.prompt_tokens.saturating_sub(self.admission_reused_tokens as usize) <= 512
++    }
++
++    pub(super) fn material_snapshot_ready(&self) -> bool {
++        self.short_material_tail() || (self.prefix.is_some()
++            && self.material_cut().is_some_and(|cut| self.prefix_tokens >= cut as u64))
++    }
++
+     pub(super) fn checkpoint_anchor(&self) -> usize {
++        if self.short_material_tail() {
++            return self.admission_reused_tokens as usize;
++        }
++        if let Some(cut) = self.material_cut() {
++            return cut;
++        }
+         if self.prefill_only {
+             return self.prompt_tokens;
+         }
+@@ -1226,6 +1295,11 @@ impl RequestScheduler {
+         tests::SELECTIONS.set(tests::SELECTIONS.get() + 1);
+         let mut accounting = request.checkpoints.clone();
+         let start = Self::prefill_cursor(request);
++        if request.short_material_tail() {
++            accounting.cuts.clear();
++            accounting.reserved_ns = 0;
++            return (accounting, false, false);
++        }
+         let is_forced_prompt_endpoint = |cut: &Cut| {
+             request.capture_prompt_endpoint
+                 && cut.role == RetentionRole::Endpoint
+@@ -1426,7 +1500,15 @@ impl RequestScheduler {
+                 fallback_split_work: 0,
+             });
+         }
+-        if fraction == 0.0 {
++        // Only offer the exact prompt endpoint if enough writable pages
++        // remain for two sets of active-lane snapshots. Quotes and copy
++        // budgets still apply. Protect the reusable anchor first.
++        let material_anchor = request.material_cut() == Some(anchor);
++        if fraction == 0.0 || (material_anchor && {
++            let pages = self.snapshot_pages.iter().map(|r| r.len()).max().unwrap_or(0);
++            let reserve = pages.saturating_mul(self.limits.max_active as usize).saturating_mul(2);
++            self.free_writable_page_count() <= reserve
++        }) {
+             return (accounting, false, false);
+         }
+         let measured_copy_ns = self.costs.measured_duration(GraphKind::Snapshot, 1);
+@@ -1465,6 +1547,26 @@ impl RequestScheduler {
+         {
+             candidates.push((request.prompt_tokens, RetentionRole::Endpoint));
+         }
++        if material_anchor {
++            candidates.retain(|(_, role)| *role == RetentionRole::Endpoint);
++        }
++        // Price one optional suffix cut for long plain text, including templates
++        // where the last message boundary precedes the long material.
++        if !material_anchor && !request.prompt_logprobs
++            && !request.message_boundaries.is_empty()
++            && request.image_slot.is_none()
++            && request.conditioned_windows.is_empty()
++            && request.prefill_spans.is_empty()
++            && let Some(chunk) = catalog.last().map(|entry| entry.capacity)
++            && let Some(stride) = catalog.iter().map(|entry| entry.capacity)
++                .find(|&n| n >= (chunk / 8).max(1))
++            && let Some(end) = reusable_chunk_end(start, request.prompt_tokens, chunk, stride)
++            && request.checkpoint_endpoint_eligible(end)
++            && !candidates.iter().any(|(pos, _)| pos.abs_diff(end) < stride / 2)
++            && anchor.abs_diff(end) >= stride / 2
++        {
++            candidates.push((end, RetentionRole::Message));
++        }
+         // The interval between accepted cuts is shared by every candidate inside it.
+         let mut between: Option<((usize, usize), Option<u64>)> = None;
+         for (endpoint, role) in candidates {
+@@ -2070,7 +2172,7 @@ impl RequestScheduler {
+         if self.limits.snapshots == 0 || !request.cache_write_policy.allows_gpu_checkpoints() {
+             return Ok(None);
+         }
+-        if request.deferred_prefill {
++        if request.deferred_prefill || request.material_snapshot_ready() {
+             return Ok(None);
+         }
+         if !self.budget_interior_anchor(request)
+@@ -5531,6 +5633,88 @@ mod tests {
+         scheduler.cancel(ep_handle).unwrap();
+     }
+ 
++    #[test]
++    fn plain_material_reservation_is_revocable_and_cancel_safe() {
++        let template = super::super::tests::scheduler(2, 128, 16);
++        let mut scheduler = RequestScheduler::new(
++            [11; 32],
++            SchedulerLimits {
++                request_slots: 4,
++                max_active: 4,
++                max_sequence_tokens: 65_536,
++                prefill_chunk_size: 16_384,
++                pages: 4096,
++                snapshots: 16,
++            },
++            template.capabilities.clone(),
++        )
++        .unwrap();
++        let caps = [128usize, 512, 1024, 2048, 4096, 8192, 16_384];
++        scheduler.prefill_graphs(&caps).unwrap();
++        let mut graphs = super::super::tests::duration_graphs(4);
++        graphs.retain(|g| g.kind != GraphKind::Prefill || caps.contains(&g.token_capacity));
++        for cap in [16_384usize] {
++            graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
++                tuned_bindings: vec![],
++                confidence_width: 0,
++                draft_tokens: 0,
++                packed_token_capacity: 0,
++                name: format!("prefill{cap}"),
++                kind: GraphKind::Prefill,
++                sampling_mode: crate::execution::SamplingMode::General,
++                handle: 1,
++                batch_capacity: 1,
++                token_capacity: cap,
++                prefill_capacity: 0,
++                estimated_duration_ns: 0,
++                input_bindings: vec![],
++            });
++        }
++        scheduler.measured_graph_durations(&graphs).unwrap();
++        measure(&mut scheduler, GraphKind::Prefill, 128, 18_000_000);
++        measure(&mut scheduler, GraphKind::Prefill, 512, 29_000_000);
++        measure(&mut scheduler, GraphKind::Prefill, 1024, 39_000_000);
++        measure(&mut scheduler, GraphKind::Prefill, 2048, 52_000_000);
++        measure(&mut scheduler, GraphKind::Prefill, 4096, 83_000_000);
++        measure(&mut scheduler, GraphKind::Prefill, 8192, 135_000_000);
++        measure(&mut scheduler, GraphKind::Prefill, 16_384, 225_000_000);
++        measure(&mut scheduler, GraphKind::Snapshot, 1, 4_500_000);
++        // Default checkpoint_extra_work_fraction is 0.05.
++        assert_eq!(scheduler.policy.checkpoint_extra_work_fraction, 0.05);
++
++
++        let mut spec = super::super::tests::spec(45_123, 8);
++        spec.message_boundaries = vec![14, 45_117];
++        let free = scheduler.free_snapshots.len();
++        let handle = scheduler.admit(spec.clone()).unwrap();
++        assert_eq!(scheduler.request(handle).unwrap().material_cut(), None);
++        scheduler.mark_material_request(handle).unwrap();
++        assert_eq!(scheduler.request(handle).unwrap().material_cut(), Some(45_056));
++        assert_eq!(scheduler.free_snapshots.len() + 1, free);
++        assert!(scheduler.revoke_unused_anchor_guards());
++        assert_eq!(scheduler.free_snapshots.len(), free);
++        scheduler.cancel(handle).unwrap();
++        let handle = scheduler.admit(spec.clone()).unwrap();
++        scheduler.mark_material_request(handle).unwrap();
++        scheduler.cancel(handle).unwrap();
++        assert_eq!(scheduler.free_snapshots.len(), free);
++        // Tool replies with no reusable prefix must still save as usual.
++        let handle = scheduler.admit(spec.clone()).unwrap();
++        scheduler.mark_tool_reply(handle).unwrap();
++        let reply = scheduler.request(handle).unwrap();
++        assert_eq!(reply.material_cut(), None);
++        assert!(!reply.short_material_tail());
++        assert!(!reply.material_snapshot_ready());
++        assert_eq!(scheduler.free_snapshots.len(), free);
++        scheduler.cancel(handle).unwrap();
++        let handle = scheduler.admit(spec).unwrap();
++        scheduler.require_prompt_endpoint_checkpoint(handle).unwrap();
++        scheduler.mark_material_request(handle).unwrap();
++        assert_eq!(scheduler.request(handle).unwrap().material_cut(), None);
++        assert_eq!(scheduler.free_snapshots.len(), free);
++        scheduler.cancel(handle).unwrap();
++    }
++
+     #[test]
+     fn default_fraction_budgets_interior_anchor_splits_and_preserves_prefix_and_terminal_capture() {
+         // SM120-like prefill catalog: fixed weight-read floor makes splitting a 453-token
+diff --git a/helios/src/scheduler/policy.rs b/helios/src/scheduler/policy.rs
+index fe82652..9502dd7 100644
+--- a/helios/src/scheduler/policy.rs
++++ b/helios/src/scheduler/policy.rs
+@@ -1422,6 +1422,23 @@ impl RequestScheduler {
+         capacity: usize,
+         cut: Option<usize>,
+     ) -> usize {
++        // For short text prompts use only graphs that leave the speculative
++        // weights resident. Large prefill graphs share their temporary memory.
++        let capacity = if capacity > 256
++            && (257..=768).contains(&request.initial_prefill_tokens())
++            && request.max_new_tokens >= 16
++            && request.execution_limit > request.prompt_tokens as u64 + 3
++            && Self::is_text_only_prefill_request(request)
++            && request.prefill_spans.is_empty()
++            && !request.deferred_prefill
++            && !request.prompt_logprobs
++            && self.terminal_prefill_catalog.is_empty()
++            && self.prefill_catalog.as_slice() == [128, 256, 1024, 4096]
++        {
++            256
++        } else {
++            capacity
++        };
+         let limit = request.prefill_limit();
+         let mut end = cut
+             .unwrap_or(request.prompt_tokens)
+@@ -3729,12 +3746,26 @@ impl RequestScheduler {
+                 continue;
+             }
+             if kind.is_prefill() {
++                let first = output.len();
+                 for &capacity in self.prefill_catalog(kind) {
+                     self.add_prefill_candidate(
+                         output, kind, capacity, mask, values, age_price, discovery,
+                         &mut prefill_plans, &mut cover_cache,
+                     );
+                 }
++                // TP2: favor a fully populated large graph for an isolated plain-text lane.
++                // Never bypass cuts, suppress the last candidate, or starve paid decode work.
++                if kind == GraphKind::Prefill && age_price == 0.0 && mask.count_ones() == 1
++                    && self.prefill_catalog.as_slice() == [128, 256, 1024, 4096]
++                    && self.terminal_prefill_catalog.is_empty()
++                    && self.slots[mask.trailing_zeros() as usize].request.as_ref().is_some_and(|r|
++                        Self::is_text_only_prefill_request(r) && !r.deferred_prefill
++                        && r.prefill_spans.is_empty() && !r.prompt_logprobs)
++                    && let Some(idx) = output[first..].iter().position(|c| c.work == 4096 && c.capacity == 4096)
++                {
++                    output.swap(first, first + idx);
++                    output.truncate(first + 1);
++                }
+             } else if kind == GraphKind::Vision {
+                 for &capacity in &self.capabilities.vision.patch_capacities {
+                     self.add_candidate(
+@@ -4080,6 +4111,24 @@ impl RequestScheduler {
+     ) -> Option<ScheduledPlan> {
+         let mut candidates = self.candidates.borrow_mut();
+         self.candidates_with_curves(&mut candidates, values, age_price, curves);
++        // TP2: a discovery pass can stick to two 2x3 launches for four
++        // lanes. Prefer one full-width launch only if that exact legal
++        // candidate covers all offers. Keep other kinds and fallbacks.
++        if matches!(self.prefill_catalog.as_slice(), [128, 256, 1024, 4096] | [128, 256, 2048] | [128, 2048] | [128, 256, 1024, 2048] | [128, 256, 512, 1024, 1536, 2048])
++            && self.speculative_fixed_width.is_some()
++        {
++            let decode_mask = candidates.iter()
++                .filter(|c| c.kind == GraphKind::Speculative && c.capacity == 3)
++                .fold(0u64, |mask, c| mask | c.mask);
++            let batch = match decode_mask.count_ones() { 2 => 2, 3 | 4 => 4, 5 | 6 => 6, 7 | 8 => 8, _ => 0 };
++            if batch != 0 && candidates.iter().any(|c| c.kind == GraphKind::Speculative
++                && c.capacity == 3 && c.batch == batch && c.mask == decode_mask
++                && c.packed_token_capacity == batch * 3)
++            {
++                candidates.retain(|c| c.kind != GraphKind::Speculative || c.capacity != 3
++                    || (c.batch == batch && c.mask == decode_mask && c.packed_token_capacity == batch * 3));
++            }
++        }
+         let ordinary_count = self.prune_padding(&mut candidates);
+         let compare = |a: &Candidate, b: &Candidate| self.compare_candidates(a, b);
+         let ordinary = *candidates[..ordinary_count].iter().max_by(|a, b| compare(a, b))?;
+diff --git a/helios/src/server/audio.rs b/helios/src/server/audio.rs
+index dbee722..98c1ad1 100644
+--- a/helios/src/server/audio.rs
++++ b/helios/src/server/audio.rs
+@@ -1426,6 +1426,8 @@ async fn handle_speech(
+         prefill_only: false,
+         preserve_message_anchor: false,
+         defer_uneconomical_anchor: false,
++        material_only: false,
++            tool_reply: false,
+     };
+ 
+     let mut generation = runtime.generate(prompt)?;
+@@ -1860,6 +1862,8 @@ mod tests {
+             prefill_only: false,
+             preserve_message_anchor: false,
+             defer_uneconomical_anchor: false,
++            material_only: false,
++            tool_reply: false,
+             cache_write_policy: Default::default(),
+         };
+ 
+diff --git a/helios/src/server/grpc.rs b/helios/src/server/grpc.rs
+index 1659dbe..7638db6 100644
+--- a/helios/src/server/grpc.rs
++++ b/helios/src/server/grpc.rs
+@@ -61,6 +61,7 @@ fn tool_parser_kind_name(kind: ToolParserKind) -> &'static str {
+     match kind {
+         ToolParserKind::QwenCoder => "qwen_coder",
+         ToolParserKind::GlmArgumentTags => "glm_argument_tags",
++        ToolParserKind::HyArgumentTags => "hy_argument_tags",
+         ToolParserKind::Dsml => "dsml",
+         ToolParserKind::Xtml => "xtml",
+         ToolParserKind::MiniMaxXml => "minimax_xml",
+diff --git a/helios/src/server/images.rs b/helios/src/server/images.rs
+index acc272e..908bf0e 100644
+--- a/helios/src/server/images.rs
++++ b/helios/src/server/images.rs
+@@ -3980,6 +3980,8 @@ pub(crate) mod tests {
+             prefill_only: false,
+             preserve_message_anchor: false,
+             defer_uneconomical_anchor: false,
++            material_only: false,
++            tool_reply: false,
+             cache_write_policy: Default::default(),
+         };
+         let mut text_gens = runtime
+diff --git a/helios/src/server/request.rs b/helios/src/server/request.rs
+index 0a0a84f..5cc25c7 100644
+--- a/helios/src/server/request.rs
++++ b/helios/src/server/request.rs
+@@ -755,6 +755,20 @@ fn prepare_inference_inner(
+             prefill_only: false,
+             preserve_message_anchor,
+             defer_uneconomical_anchor: trailing_message_mutated,
++            tool_reply: raw.is_none() && !request.tools.is_empty()
++                && !trailing_message_mutated && !preserve_message_anchor
++                && normalized.last().is_some_and(|msg| msg["role"] == "tool")
++                && opts.logprobs.is_none() && opts.prompt_logprobs.is_none(),
++            material_only: raw.is_none()
++                // For a first user turn with tool definitions the rendered token
++                // sequence already includes the schemas. Reuse still requires
++                // exact prefix match and all normal scheduler constraints.
++                && (request.tools.is_empty() || previous_prefix.is_none())
++                && !trailing_message_mutated
++                && normalized.len() == 1 + usize::from(first_is_system)
++                && normalized.last().is_some_and(|msg| msg["role"] == "user")
++                && opts.logprobs.is_none()
++                && opts.prompt_logprobs.is_none(),
+         },
+         output,
+         rendered_prompt: rendered.text,
+@@ -2418,6 +2432,8 @@ mod tests {
+                 prefill_only: false,
+                 preserve_message_anchor: false,
+                 defer_uneconomical_anchor: false,
++                material_only: false,
++            tool_reply: false,
+             },
+             output: None,
+             rendered_prompt: String::new(),
+diff --git a/helios/src/server/runtime.rs b/helios/src/server/runtime.rs
+index c51229a..04b32fe 100644
+--- a/helios/src/server/runtime.rs
++++ b/helios/src/server/runtime.rs
+@@ -65,6 +65,8 @@ pub struct Prompt {
+     /// Defer splitting an observed ephemeral-tail anchor on cached continuations when the
+     /// split overhead exceeds the newly added prefix's marginal prefill duration.
+     pub defer_uneconomical_anchor: bool,
++    pub material_only: bool,
++    pub tool_reply: bool,
+ }
+ 
+ #[derive(Clone)]
+@@ -5067,6 +5069,18 @@ impl<'a> Worker<'a> {
+                 }
+                 continue;
+             }
++            if incoming.prompt.tool_reply && parked.is_none()
++                && incoming.fanout_leader.is_none() && incoming.prompt.conditioned_inputs.is_empty()
++                && incoming.prompt.data.audio_reference.is_none()
++            {
++                self.scheduler.mark_tool_reply(handle)?;
++            }
++            if incoming.prompt.material_only && parked.is_none() && incoming.fanout_leader.is_none()
++                && incoming.prompt.conditioned_inputs.is_empty()
++                && incoming.prompt.data.audio_reference.is_none()
++            {
++                self.scheduler.mark_material_request(handle)?;
++            }
+             let initial_prompt_tokens = parked
+                 .as_ref()
+                 .and_then(|parked| parked.carried.prompt_tokens)
+@@ -8434,6 +8448,8 @@ mod tests {
+                 tml_guard: None,
+                 preserve_message_anchor: false,
+                 defer_uneconomical_anchor: false,
++                material_only: false,
++            tool_reply: false,
+                 cache_write_policy: Default::default(),
+             },
+             derived_cache_salt: None,
+diff --git a/helios/src/server/runtime/phase_tests.rs b/helios/src/server/runtime/phase_tests.rs
+index d0ef6f7..a414e48 100644
+--- a/helios/src/server/runtime/phase_tests.rs
++++ b/helios/src/server/runtime/phase_tests.rs
+@@ -242,6 +242,8 @@ impl Fixture {
+             prefill_only: false,
+             preserve_message_anchor: false,
+             defer_uneconomical_anchor: false,
++            material_only: false,
++            tool_reply: false,
+             cache_write_policy: Default::default(),
+             ignore_eos: false,
+             cache_salt: None,
+@@ -8187,6 +8189,8 @@ fn model_runtime_close_joins_image_preparation_before_executor_close_and_propaga
+         cache_write_policy: Default::default(),
+         preserve_message_anchor: false,
+         defer_uneconomical_anchor: false,
++        material_only: false,
++        tool_reply: false,
+     };
+     let _generation = runtime.generate(prompt).unwrap();
+ 
+@@ -22224,6 +22228,8 @@ async fn prefill_anchor_completes_with_finish_reason_stop_zero_output_and_full_p
+         cache_write_policy: Default::default(),
+         preserve_message_anchor: false,
+         defer_uneconomical_anchor: false,
++        material_only: false,
++        tool_reply: false,
+     };
+ 
+     let mut prefill_gen = runtime.prefill_anchor(make_prompt(16)).unwrap();
+diff --git a/helios/src/server/runtime/prompt_tests.rs b/helios/src/server/runtime/prompt_tests.rs
+index bff38fc..60b768f 100644
+--- a/helios/src/server/runtime/prompt_tests.rs
++++ b/helios/src/server/runtime/prompt_tests.rs
+@@ -56,6 +56,8 @@ fn prompt_prefill_gpu_and_native_costs() {
+                         prefill_only: false,
+                         preserve_message_anchor: false,
+                         defer_uneconomical_anchor: false,
++                        material_only: false,
++                        tool_reply: false,
+                         cache_write_policy: Default::default(),
+                     };
+                     runtime.metrics().scheduler_trace.drain(&mut samples);

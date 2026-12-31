@@ -3,7 +3,7 @@
 
 Reads the core's SignedRank allocations, PreparedWeightCatalog tensor offsets,
 and vision execution buffers directly from model.safetensors — no hardcoded
-device-XX names or 165-specific SHA-256 digests.
+device-XX names or host-specific SHA-256 digests.
 
 Usage:
   python3 sm89-hy4-flash/scripts/generate_tp4_placement.py \

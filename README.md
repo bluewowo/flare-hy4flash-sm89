@@ -6,7 +6,7 @@
 
 **Hy4.1-Flash** · [腾讯 Hy4.1 BF16 权重](https://modelscope.cn/models/Tencent-Hunyuan/Hy4.1-flash)
 
-- **[Hy4.1 双卡指南 · TP2 MXFP4](sm89-hy4-flash/docs/HY41_TP2.md)** — 2 × 48 GB，推荐 D 版八路，另有 C 版、Short 八路和四路。
+- **[Hy4.1 双卡指南 · TP2 MXFP4](sm89-hy4-flash/docs/HY41_TP2.md)** — 2 × 48 GB，推荐 **W12-v3 八路**，另有 D 版、C 版、Short 八路和四路。
 - **[Hy4.1 四卡指南 · TP4 FP8](QUICKSTART.md)** — 4 × 48 GB，8 路文本并发，推荐 4096 分块。
 
 **Hy4-Flash** · [腾讯 Hy4 FP8 权重](https://huggingface.co/tencent/Hy4-flash-FP8)
@@ -18,16 +18,33 @@
 
 ## Hy4.1 双卡快速启动
 
-先按[Hy4.1 双卡指南](sm89-hy4-flash/docs/HY41_TP2.md)准备依赖、双向 P2P 和本地存储。下面部署 D 版八路。它在长篇纯文本末尾保留可复用的缓存点，适合同一份材料反复换题。沿用 [C 版](sm89-hy4-flash/hy41-tp2-c.sh) 的图选择和权重精度，每块预填充至多 2048 token，DFly2.1 固定两枚草稿。双卡参考机的八路共享窗口为 380,416 token。若更看重中短提示和大图的首字延迟，可选 [Short 八路](sm89-hy4-flash/hy41-tp2-short.sh)（354,816 token）。并发需求较低时可选[原四路入口](sm89-hy4-flash/hy41-tp2.sh)，分块 4096，参考窗口 389,888 token。
+**双卡生产配方 W12-v3** 使用官方 BF16 源权重、MXFP4 路由专家和 4096 token 满块图。DFly2.1 固定两枚草稿。八路共享 380,416 token，图像编码并发为 1。服务名沿用 `Hy4-Flash`，默认只监听 `127.0.0.1:8075`。
+
+| 调整 | 作用 |
+| --- | --- |
+| 4096 与 128 两张预填充图 | 长材料走大图，小尾段保留短图。精简图目录，为共享 KV 留空间 |
+| 专家矩阵与稀疏索引 | 重排 FC1、FC2 线程块，双卡分摊索引计算，重排独立计算依赖 |
+| BF16 投影 | 每张满块图恢复 12 处注意力 q_b 和 41 处共享专家 down 的 BF16 矩阵计算 |
+| v3 运行时 | 保护长材料和工具回填缓存，保留原生参数标签解析与格式提示 |
+
+双卡参考机一次 **255,964 token** 冷输入，缓存命中为零，到首段 25.20 秒，折算 **10,156 token/s**。这条记录只测长文通路。输出预算有限，不能作为精度或生成速度指标。下方四卡数据使用另一套核心。
+
+先按[双卡指南](sm89-hy4-flash/docs/HY41_TP2.md)安装依赖、验证双向 P2P，并准备独立工作区。两张标准 24 GB 显卡不适用。
 
 ```bash
 git clone https://github.com/bluewowo/flare-hy4flash-sm89.git
 cd flare-hy4flash-sm89
 export CUDA_VISIBLE_DEVICES=0,1
-bash sm89-hy4-flash/hy41-tp2-d.sh up "$HOME/hy41-tp2-d"
+export RUSTUP_TOOLCHAIN=1.94.1
+W="$HOME/hy41-tp2-w12v3"
+ENTRY=sm89-hy4-flash/hy41-tp2-w12.sh
+bash "$ENTRY" up "$W"
 ```
 
-已有完整 BF16 权重时，用 `bash sm89-hy4-flash/hy41-tp2-d.sh up "$HOME/hy41-tp2-d" /models/Hy4.1-flash`。适用条件和复测方法见[长材料缓存](sm89-hy4-flash/docs/HY41_TP2.md#长材料缓存)。首次构建完成后，用 `bash sm89-hy4-flash/hy41-tp2-d.sh serve "$HOME/hy41-tp2-d"` 重启。验收用同一入口的 `check` 和 `bench`，八路应看到 `C=8 active_peak=8`。切换配方时用独立工作目录重新构建，可复用 BF16 源目录，旧工作目录可保留供回退。
+- **已有完整 BF16 目录**　把最后一行换成 `bash "$ENTRY" up "$W" /models/Hy4.1-flash`。默认从 ModelScope 获取固定快照。导出前仍需转换为 MXFP4。
+- **重启与验收**　用同一工作区执行 `bash "$ENTRY" check "$W"` 和 `bash "$ENTRY" serve "$W"`。另开终端按[验收步骤](sm89-hy4-flash/docs/HY41_TP2.md#验收与故障定位)复测。
+- **已有 D 版**　保留[原入口](sm89-hy4-flash/hy41-tp2-d.sh)和工作区。W12-v3 需要重新导出 4096 图，不能只换二进制。两版可以共用完整 BF16 源目录。
+- **签名与代码**　[部署脚本](sm89-hy4-flash/hy41/deploy.py)在本机创建开发发布者并重签。[图重建](sm89-hy4-flash/hy41/fp4/w12/build.py)和[运行时补丁](sm89-hy4-flash/patches/runtime-0711.patch)均提供源码。仓库不分发权重、编译产物、开发私钥、信任记录或 DUO。
 
 ## Hy4.1 四卡快速启动
 

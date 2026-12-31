@@ -46,7 +46,14 @@ def check_imports(work):
                 f"{module} must come from {work / folder}")
 
 
+def w12_profile(work):
+    marker = work / "tensor-parallel"
+    return marker.is_file() and marker.read_text().strip() == "hy41-tp2-mxfp4-w12v3"
+
+
 def short_profile(work):
+    if w12_profile(work):
+        return True
     marker = work / "tensor-parallel"
     return marker.is_file() and marker.read_text().strip() in {
         "hy41-tp2-mxfp4-short8", "hy41-tp2-mxfp4-short8c", "hy41-tp2-mxfp4-short8d"
@@ -150,7 +157,7 @@ def check_index(path, count, files, *, tp=4):
     print(f"Checked {len(wm)} indexed tensors in {len(expected)} files at {path}", flush=True)
 
 
-def verify(work, path, tp=4, *, max_width=3, fixed_tp2=False, short8=False, tuned=False):
+def verify(work, path, tp=4, *, max_width=3, fixed_tp2=False, short8=False, tuned=False, w12_final=False):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     from generate_tp4_placement import load_proto_modules
     from optimize_tp4_core import digest, sig_msg
@@ -193,6 +200,10 @@ def verify(work, path, tp=4, *, max_width=3, fixed_tp2=False, short8=False, tune
     if tuned:
         require(tp == 4 and max_width == 5, "The tuned TP4 profile needs DFly2.1")
         chunks = (128, 256, *range(512, 4097, 512))
+    w12 = w12_profile(work)
+    if w12:
+        require(short8 and tp == 2, "W12 requires eight slots")
+        chunks = (128, 4096) if w12_final else (128, 256, *range(512, 4097, 512))
     required.update(f"prefill{n}" for n in chunks)
     required.update(f"vision{n}" for n in (256, 1024, 4096, 16384))
     for sr in m.ranks:
@@ -203,6 +214,15 @@ def verify(work, path, tp=4, *, max_width=3, fixed_tp2=False, short8=False, tune
                 deployment.ranks[sr.rank].body_digest == digest(sr.body), "Rank commitment mismatch")
         names = {g.name for g in rank.graphs}
         require(rank.execution.max_active == batches[-1], f"Rank {sr.rank} has max_active={rank.execution.max_active}")
+        if w12 and w12_final:
+            require(len(rank.graphs) == len(rank.execution.graphs) == len(names) == 36
+                    and names == {g.name for g in rank.execution.graphs}, "W12 catalog mismatch")
+            require({"hy_bf12", "restore_vectors"} <= {f.symbol for f in rank.functions}, "Missing W12 kernels")
+            rules = json.loads((SCRIPTS.parent / "hy41/fp4/w12/placement.json").read_text())
+            arenas = {a.name: a.nbytes for a in rank.allocations}
+            for rule in rules:
+                if rule.get("rank", sr.rank) == sr.rank:
+                    require(arenas.get(rule["allocation"]) == rule["size_mib"] * 2**20, "W12 placement mismatch")
         if short8 or tuned:
             require({n for n in names if n.startswith("prefill")} == {f"prefill{n}" for n in chunks},
                     "Unexpected eight-slot prefill catalog")

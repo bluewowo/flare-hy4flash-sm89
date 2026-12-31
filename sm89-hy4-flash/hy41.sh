@@ -14,7 +14,7 @@ if [[ ${1:-} == --tp4-tuned ]]; then
     recipe=hy41-tp4-k128-4096-tuned
     bench_chunk=4096
     shift
-elif [[ ${1:-} == --tp2 || ${1:-} == --tp2-short || ${1:-} == --tp2-c || ${1:-} == --tp2-d ]]; then
+elif [[ ${1:-} == --tp2 || ${1:-} == --tp2-short || ${1:-} == --tp2-c || ${1:-} == --tp2-d || ${1:-} == --tp2-w12 ]]; then
     variant=$1
     shift
     tp=2
@@ -23,7 +23,10 @@ elif [[ ${1:-} == --tp2 || ${1:-} == --tp2-short || ${1:-} == --tp2-c || ${1:-} 
     fmt=mxfp4
     options=(--fp4)
     bench_chunk=4096
-    if [[ $variant == --tp2-d ]]; then
+    if [[ $variant == --tp2-w12 ]]; then
+        recipe=hy41-tp2-mxfp4-w12v3
+        export HY41_CAP8=thinhot4096 HY41_NATIVE_TOOL_HINT=1
+    elif [[ $variant == --tp2-d ]]; then
         recipe=hy41-tp2-mxfp4-short8d
         bench_chunk=2048
     elif [[ $variant == --tp2-c ]]; then

@@ -3,6 +3,7 @@ set -euo pipefail
 export HF_HUB_OFFLINE=1
 case ${1:-four} in
     four) slots=4; chunk=4096 ;;
+    w12) slots=8; chunk=4096 ;;
     short8) slots=8; chunk=2048 ;;
     *) echo "Unknown Hy4.1 TP2 profile" >&2; exit 2 ;;
 esac

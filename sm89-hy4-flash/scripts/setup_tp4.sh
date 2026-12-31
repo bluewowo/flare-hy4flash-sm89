@@ -69,7 +69,9 @@ cp "$pack"/kernels/{dense_mla_sm89,sm89_fp8_moe,sm89_prefill_fp8_dense}.py src/h
 if [[ ! -e src/flashinfer/flashinfer/data/include ]]; then
     (cd src/flashinfer && "$py" -c 'import build_backend as b; b._create_data_dir(use_symlinks=True)')
 fi
-if [[ ! -d runtime ]]; then
+if [[ ${1:-} == hy41-tp2-mxfp4-w12v3 ]]; then
+    "$pack/scripts/prepare_runtime.sh" "$work/runtime"
+elif [[ ! -d runtime ]]; then
     tree=$(mktemp -d "$work/runtime.XXXXXXXX")
     git -C "$root" archive HEAD | tar xf - -C "$tree"
     (cd "$tree" && git apply "$pack/patches/helios-tp4-reuse-and-rank-placement.patch")

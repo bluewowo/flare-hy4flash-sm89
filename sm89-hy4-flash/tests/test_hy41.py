@@ -114,6 +114,8 @@ def test_tp2_mxfp4_reconstruction(monkeypatch):
         ("hy41-tp4-tuned.sh", "hy41-tp4-k128-8192"),
         ("hy41-tp4-tuned.sh", "hy41-tp2-mxfp4-short8"),
         ("hy41-tp2-short.sh", "hy41-tp4-k128-4096-tuned"),
+        ("hy41-tp2-w12.sh", "hy41-tp2-mxfp4-short8d"),
+        ("hy41-tp2-d.sh", "hy41-tp2-mxfp4-w12v3"),
         ("hy41-tp2-d.sh", "hy41-tp2-mxfp4-short8c"),
         ("hy41-tp2-c.sh", "hy41-tp2-mxfp4-short8d"),
     ],
@@ -150,3 +152,18 @@ def test_tp4_export_profile(tmp_path, monkeypatch, marker, chunk):
         ("--speculative-token-capacity", "48"),
     ]:
         assert args.count(option) == 1 and args[args.index(option) + 1] == value
+
+def test_w12_export_contract(tmp_path, monkeypatch):
+    python = tmp_path / "python"
+    python.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    python.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path) + ":/usr/bin:/bin")
+    monkeypatch.setenv("CKPT", str(tmp_path / "checkpoint"))
+    monkeypatch.setenv("CFG", str(tmp_path / "config"))
+    proc = launch("hy41/fp4/export.sh", "w12")
+    assert proc.returncode == 0, proc.stderr
+    args = proc.stdout.splitlines()
+    for option, value in [("--prefill-chunk-size", "4096"), ("--max-concurrency", "8"),
+                          ("--image-concurrency", "1"), ("--mtp-draft-tokens", "2")]:
+        assert args.count(option) == 1 and args[args.index(option) + 1] == value
+    assert "--no-mtp-adaptive-verification" in args

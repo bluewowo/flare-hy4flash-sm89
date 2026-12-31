@@ -78,6 +78,7 @@ def placement(core, *, short8=False, compact=False):
 
 
 def launch(work, core, check, *, short8=False):
+    from tp4 import w12_profile
     binary = work / "bin/flare"
     for name in (CONFIG, PROFILE):
         require((work / name).is_file(), f"Missing {name}")
@@ -107,7 +108,7 @@ def launch(work, core, check, *, short8=False):
             "--embedding-table-storage",
             "ram",
             "--kv-cache-limit",
-            "memory",
+            *(["380416", "--kv-cache-extend", "off"] if w12_profile(work) else ["memory"]),
             "--prefix-cache-memory",
             "64G",
             "--max-concurrency",

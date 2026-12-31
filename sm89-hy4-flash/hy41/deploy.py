@@ -7,7 +7,7 @@ import sys
 import subprocess
 import tempfile
 from tp4 import CONFIG, KEY, PROFILE, SCRIPTS, preflight, require, run, short_profile
-from tp4 import verify as verify_tp4
+from tp4 import verify as verify_tp4, w12_profile
 from verify_input import check_ready
 
 HERE = Path(__file__).resolve().parent
@@ -18,9 +18,12 @@ TP = 2 if FP4 else 4
 SHORT8 = FP4 and short_profile(Path(os.environ["WORK_DIR"]))
 
 
-def verify(work, path):
+W12 = FP4 and w12_profile(Path(os.environ["WORK_DIR"]))
+
+
+def verify(work, path, *, final=False):
     if FP4:
-        return verify_tp4(work, path, tp=2, fixed_tp2=True, short8=SHORT8)
+        return verify_tp4(work, path, tp=2, fixed_tp2=True, short8=SHORT8, w12_final=W12 and final)
     return verify_tp4(work, path, max_width=5, tuned=is_tuned(work))
 
 
@@ -39,7 +42,7 @@ def build(work):
             check_ready(ckpt, FP4)
             os.environ.update(CKPT=str(ckpt), CFG=str(work / CONFIG))
             if FP4:
-                run("bash", HERE / "fp4/export.sh", "short8" if SHORT8 else "four")
+                run("bash", HERE / "fp4/export.sh", "w12" if W12 else "short8" if SHORT8 else "four")
             else:
                 run("bash", HERE / "export.sh", "--speculative-token-capacity", "48")
             candidates = list((work / "cores/models").glob("*/*/model.safetensors"))
@@ -51,23 +54,26 @@ def build(work):
         verify(work, raw)
         with tempfile.TemporaryDirectory(prefix="patch-", dir=work / "cores") as tmp:
             target = Path(tmp) / "signed"
-            run(
-                sys.executable,
-                *(
-                    [HERE / "fp4/optimize.py", *(["--short8"] if SHORT8 else [])]
-                    if FP4
-                    else [SCRIPTS / "optimize_tp4_core.py", "--simt-small-projection"]
-                ),
-                "--core",
-                raw,
-                "--out",
-                target,
-                "--signing-key",
-                work / KEY,
-                "--flashinfer",
-                work / "src/flashinfer",
-            )
-            verify(work, target / "model.safetensors")
+            if W12:
+                subprocess.run([sys.executable, HERE / "fp4/w12/build.py", work, raw, target], cwd=tmp, check=True)
+            else:
+                run(
+                    sys.executable,
+                    *(
+                        [HERE / "fp4/optimize.py", *(["--short8"] if SHORT8 else [])]
+                        if FP4
+                        else [SCRIPTS / "optimize_tp4_core.py", "--simt-small-projection"]
+                    ),
+                    "--core",
+                    raw,
+                    "--out",
+                    target,
+                    "--signing-key",
+                    work / KEY,
+                    "--flashinfer",
+                    work / "src/flashinfer",
+                )
+            verify(work, target / "model.safetensors", final=True)
             if is_tuned(work):
                 # Compile and verify both passes before making the core visible to serve.
                 tuned = Path(tmp) / "tuned"
@@ -78,13 +84,15 @@ def build(work):
                 )
                 target = tuned
             target.rename(out)
-    verify(work, out / "model.safetensors")
+    verify(work, out / "model.safetensors", final=True)
     placement.with_suffix(".tmp").write_text(json.dumps(expected_rules(out / "model.safetensors"), indent=2))
     placement.with_suffix(".tmp").replace(placement)
     print("Prepared", out)
 
 
 def expected_rules(core):
+    if W12:
+        return json.loads((HERE / "fp4/w12/placement.json").read_text())
     if FP4:
         from fp4.profile import placement
 
@@ -108,7 +116,7 @@ def main(action):
             return
     core = work / "cores/optimized/model.safetensors"
     print("Using", core, flush=True)
-    verify(work, core)
+    verify(work, core, final=True)
     placement = work / "bin/flare.placement.json"
     rules = json.loads(placement.read_text())
     require(rules == expected_rules(core), "Placement differs from this local core")
