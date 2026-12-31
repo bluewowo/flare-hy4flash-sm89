@@ -1,11 +1,6 @@
 name: GPU tests
 
 on:
-  push:
-    branches:
-      - main
-  schedule:
-    - cron: '0 9 * * *'
   workflow_dispatch:
     inputs:
       run_tp2:
@@ -24,39 +19,8 @@ env:
   RUST_TOOLCHAIN: 1.94.1
 
 jobs:
-  changes:
-    runs-on: ubuntu-24.04
-    outputs:
-      run: ${{ steps.filter.outputs.run }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Detect GPU-relevant changes
-        id: filter
-        shell: bash
-        run: |
-          if [[ "${{ github.event_name }}" != "push" ]]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          before="${{ github.event.before }}"
-          if [[ -z "$before" || "$before" == "0000000000000000000000000000000000000000" ]] || ! git cat-file -e "${before}^{commit}" 2>/dev/null; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          changed="$(git diff --name-only "$before" "${{ github.sha }}")"
-          if printf '%s\n' "$changed" | grep -Eq '^(ignition|heliopause|helios|selene|eos|tests|pyproject\.toml|\.github/workflows/gpu-tests\.yml)(/|$)'; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          fi
-
   gpu-1:
     name: SM120 1-GPU CUDA tests
-    needs: changes
-    if: needs.changes.outputs.run == 'true'
     timeout-minutes: 45
     runs-on: linux-amd64-gpu-rtxpro6000-latest-1
     steps:
@@ -166,12 +130,7 @@ jobs:
 
   gpu-2:
     name: SM120 2-GPU TP CUDA tests
-    needs: changes
-    if: >-
-      needs.changes.outputs.run == 'true' && (
-        github.event_name == 'schedule' ||
-        (github.event_name == 'workflow_dispatch' && inputs.run_tp2)
-      )
+    if: inputs.run_tp2
     timeout-minutes: 45
     runs-on: linux-amd64-gpu-rtxpro6000-latest-2
     steps:
