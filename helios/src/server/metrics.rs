@@ -256,6 +256,7 @@ pub(super) struct Metrics {
     checkpoint_extra_work_ns: AtomicU64,
     checkpoint_anchor_guards: AtomicU64,
     pub(super) copyout_headroom_deferrals: AtomicU64,
+    pub(super) host_outbound_deferrals: AtomicU64,
     active_requests: AtomicU64,
     free_slots: AtomicU64,
     retiring_slots: AtomicU64,
@@ -900,6 +901,7 @@ impl Metrics {
             ("checkpoint_extra_work_nanoseconds_total", "counter", &self.checkpoint_extra_work_ns),
             ("checkpoint_anchor_reservations", "gauge", &self.checkpoint_anchor_guards),
             ("host_cache_copyout_headroom_deferrals_total", "counter", &self.copyout_headroom_deferrals),
+            ("host_cache_outbound_deferrals_total", "counter", &self.host_outbound_deferrals),
         ] {
             let _ = writeln!(text, "# TYPE flare_{name} {kind}\nflare_{name} {}", counter.load(Ordering::Relaxed));
         }
@@ -1680,6 +1682,7 @@ mod tests {
             ..Default::default()
         });
         metrics.copyout_headroom_deferrals.fetch_add(9, Ordering::Relaxed);
+        metrics.host_outbound_deferrals.fetch_add(4, Ordering::Relaxed);
         let text = metrics.render();
         for expected in [
             "flare_checkpoint_captures_total{role=\"anchor\"} 2\n",
@@ -1691,6 +1694,7 @@ mod tests {
             "flare_checkpoint_extra_work_nanoseconds_total 800\n",
             "flare_checkpoint_anchor_reservations 1\n",
             "flare_host_cache_copyout_headroom_deferrals_total 9\n",
+            "flare_host_cache_outbound_deferrals_total 4\n",
         ] {
             assert!(text.contains(expected), "missing {expected}");
         }

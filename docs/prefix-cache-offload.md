@@ -201,6 +201,26 @@ complete page chain, tail count, bucket digest, and row slot.
   committed local copy (lookup hints never suffice); `Unprofitable` is a
   terminal skip for a disk-only store; `Oversize` covers records (with required
   ancestors) that cannot fit the disk limit.
+- At most `MAX_OUTBOUND_PUBLICATIONS` (one) worker-submitted `Queued`
+  publication holds copy-out pins at a time; the worker tracks its submitted
+  `Queued` publications, inserting when `store` returns `Queued` and removing on
+  `Stored` or `Deferred`. Offered publications beyond that bound defer without
+  a pin through the copy-out deferral list and retry after store progress or an
+  admission-resource change, so checkpoints queued from an earlier batch stay
+  evictable when a later admission needs their pages. The bound applies
+  regardless of whether an admission is waiting. Because host-store publication
+  submissions are serialized, prefix-cache fill can be delayed until earlier
+  copies complete, and deferred offers are abandoned if their checkpoints are
+  evicted first. Store-reported `outbound_in_flight` may include store-internal
+  outbound work beyond worker-pinned copies (for example disk writes in a
+  composite store, or internally deferred memory copies); it is used for
+  urgency and metrics, not for this bound. While the bound is active, deferred
+  publications are retried ahead of fresh offers. First-time deferrals of this
+  kind increment `flare_host_cache_outbound_deferrals_total`; entries already
+  deferred do not increment it again. A deferred-store retry (`prior_retry`)
+  blocked by copy-out headroom keeps its `StoreReason` and retries through the
+  normal slab/capacity gate instead of becoming an untyped copy-out deferral; a
+  retry blocked by the outbound bound remains waiting in `deferred_stores`.
 - `Retry` takes no copy; `Deferred` releases the pin and schedules retry after
   store progress. Before re-submitting a deferred `StoreReason::Slabs`
   publication, the worker checks `can_retry_slabs` (`CompositeStore` returns
@@ -418,10 +438,11 @@ drains offered checkpoints; `release_after_shutdown` drops tickets.
 ### 2.8 Worker integration
 
 `Worker` (`helios/src/server/runtime.rs`) runs `service_store` before planning
-each step: polling completions, applying inbound/outbound results, delivering
-logical eviction notices (including compaction lineage), refreshing recency via
-`reused`, submitting `store` (taking copy-out pins before the next admission),
-and retrying capacity deferrals after progress.
+each step. `service_store` polls completions, applies inbound/outbound results,
+delivers logical eviction notices (including compaction lineage), refreshes
+recency via `reused`, submits `store` within the unconditional outbound
+publication bound (taking copy-out pins before the next admission), and retries
+capacity and outbound-bound deferrals after progress.
 
 Admission prices saved prefill time via the scheduler's read-only prefill-delta
 estimator over prepared graph timings (covering terminal/scored variants,
