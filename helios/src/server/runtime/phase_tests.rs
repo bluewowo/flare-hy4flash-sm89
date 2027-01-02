@@ -7593,6 +7593,330 @@ fn local_copyout_rechecks_headroom_after_each_queued_pin() {
     assert_eq!(pins(&worker, second), 1);
 }
 
+#[test]
+fn outbound_publication_limit_defers_without_pins_until_store_progress() {
+    use flare_selene::StoreOutcome;
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 4;
+    fixture.config.limits.max_sequence_tokens = 256;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.extend([StoreOutcome::Queued; 3]);
+    worker.attach_store(Some(Box::new(store)));
+    let first = unpinned_checkpoint(&mut worker, 0, 64);
+    let second = unpinned_checkpoint(&mut worker, 1, 64);
+    let third = unpinned_checkpoint(&mut worker, 2, 64);
+    assert!(worker.pending.is_empty());
+    assert!(worker.parked.is_empty());
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 1);
+    assert_eq!(fake_store(&mut worker).stored[0].id, first);
+    assert_eq!(pins(&worker, first), 1);
+    assert_eq!(pins(&worker, second), 0);
+    assert_eq!(pins(&worker, third), 0);
+    assert_eq!(worker.deferred_copyouts, [second, third]);
+    assert_eq!(worker.store_outbound_in_flight, 1);
+    assert_eq!(
+        fixture.metrics.host_outbound_deferrals.load(Ordering::Relaxed),
+        2
+    );
+    assert_eq!(
+        fixture.metrics.copyout_headroom_deferrals.load(Ordering::Relaxed),
+        0
+    );
+
+    assert!(!worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 1);
+    assert_eq!(worker.deferred_copyouts, [second, third]);
+    assert_eq!(pins(&worker, first), 1);
+    assert_eq!(pins(&worker, second), 0);
+    assert_eq!(pins(&worker, third), 0);
+
+    complete_store(&mut worker, first, true);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 2);
+    assert_eq!(fake_store(&mut worker).stored[1].id, second);
+    assert_eq!(pins(&worker, second), 1);
+    assert_eq!(pins(&worker, third), 0);
+    assert_eq!(worker.deferred_copyouts, [third]);
+    assert_eq!(
+        fixture.metrics.host_outbound_deferrals.load(Ordering::Relaxed),
+        2
+    );
+
+    complete_store(&mut worker, second, true);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 3);
+    assert_eq!(fake_store(&mut worker).stored[2].id, third);
+    assert_eq!(pins(&worker, third), 1);
+    assert!(worker.deferred_copyouts.is_empty());
+    assert_eq!(
+        fixture.metrics.host_outbound_deferrals.load(Ordering::Relaxed),
+        2
+    );
+}
+
+#[test]
+fn deferred_store_event_releases_outbound_publication_bound() {
+    use flare_selene::{StoreOutcome, StoreReason};
+    let mut fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.extend([StoreOutcome::Queued; 2]);
+    worker.attach_store(Some(Box::new(store)));
+    let first = unpinned_checkpoint(&mut worker, 0, 64);
+    let second = unpinned_checkpoint(&mut worker, 1, 64);
+
+    assert!(worker.service_store().unwrap());
+    let stored = &fake_store(&mut worker).stored;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].id, first);
+    assert_eq!(worker.deferred_copyouts, [second]);
+    assert_eq!(pins(&worker, first), 1);
+
+    fake_store(&mut worker)
+        .events
+        .push_back(flare_selene::StoreEvent::Deferred {
+            checkpoint: first,
+            reason: StoreReason::Budget,
+        });
+    assert!(worker.service_store().unwrap());
+    let stored = &fake_store(&mut worker).stored;
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[1].id, second);
+    assert_eq!(pins(&worker, first), 0);
+    assert_eq!(pins(&worker, second), 1);
+    assert!(worker.deferred_copyouts.is_empty());
+    assert_eq!(worker.queued_publications, [second].into_iter().collect());
+    assert_eq!(worker.deferred_stores, [(first, StoreReason::Budget)]);
+}
+
+#[test]
+fn store_reported_outbound_without_queued_publication_does_not_block() {
+    use flare_selene::StoreOutcome;
+    let mut fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.outbound_in_flight = 1;
+    store.store_outcomes.push_back(StoreOutcome::Queued);
+    worker.attach_store(Some(Box::new(store)));
+    let id = unpinned_checkpoint(&mut worker, 0, 64);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 1);
+    assert_eq!(fake_store(&mut worker).stored[0].id, id);
+    assert_eq!(pins(&worker, id), 1);
+    assert!(worker.deferred_copyouts.is_empty());
+    assert_eq!(
+        fixture.metrics.host_outbound_deferrals.load(Ordering::Relaxed),
+        0
+    );
+}
+
+#[test]
+fn outbound_publication_limit_preserves_slab_retry_reason() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let mut fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store
+        .store_outcomes
+        .extend([Retry(StoreReason::Slabs), Queued, Queued]);
+    worker.attach_store(Some(Box::new(store)));
+    let retried = unpinned_checkpoint(&mut worker, 0, 64);
+
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 1);
+    assert_eq!(worker.deferred_stores, [(retried, StoreReason::Slabs)]);
+    assert!(worker.deferred_copyouts.is_empty());
+
+    let blocker = unpinned_checkpoint(&mut worker, 2, 64);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 2);
+    assert_eq!(fake_store(&mut worker).stored[1].id, blocker);
+    assert_eq!(pins(&worker, blocker), 1);
+    assert_eq!(worker.deferred_stores, [(retried, StoreReason::Slabs)]);
+
+    let fresh = unpinned_checkpoint(&mut worker, 1, 64);
+    fake_store(&mut worker).progress += 1;
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 2);
+    assert_eq!(worker.deferred_stores, [(retried, StoreReason::Slabs)]);
+    assert_eq!(worker.deferred_copyouts, [fresh]);
+    assert_eq!(pins(&worker, retried), 0);
+    assert_eq!(pins(&worker, fresh), 0);
+    assert_eq!(
+        fixture.metrics.host_outbound_deferrals.load(Ordering::Relaxed),
+        1
+    );
+
+    complete_store(&mut worker, blocker, true);
+    fake_store(&mut worker).retry_slabs_ready = Some(std::collections::HashSet::new());
+    fake_store(&mut worker).progress += 1;
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 3);
+    assert_eq!(fake_store(&mut worker).stored[2].id, fresh);
+    assert_eq!(worker.deferred_stores, [(retried, StoreReason::Slabs)]);
+    assert!(worker.deferred_copyouts.is_empty());
+    assert_eq!(pins(&worker, fresh), 1);
+    assert_eq!(pins(&worker, retried), 0);
+    assert_eq!(
+        fixture.metrics.host_outbound_deferrals.load(Ordering::Relaxed),
+        1
+    );
+}
+
+#[test]
+fn deferred_copyout_precedes_fresh_publication_under_outbound_bound() {
+    use flare_selene::StoreOutcome;
+    let mut fixture = Fixture::new();
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.extend([StoreOutcome::Queued; 3]);
+    worker.attach_store(Some(Box::new(store)));
+    let first = unpinned_checkpoint(&mut worker, 0, 64);
+    let waiting = unpinned_checkpoint(&mut worker, 1, 64);
+
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 1);
+    assert_eq!(fake_store(&mut worker).stored[0].id, first);
+    assert_eq!(worker.deferred_copyouts, [waiting]);
+    assert_eq!(
+        fixture.metrics.host_outbound_deferrals.load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(pins(&worker, first), 1);
+    assert_eq!(pins(&worker, waiting), 0);
+
+    let fresh = unpinned_checkpoint(&mut worker, 2, 64);
+    complete_store(&mut worker, first, true);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 2);
+    assert_eq!(fake_store(&mut worker).stored[1].id, waiting);
+    assert_eq!(pins(&worker, waiting), 1);
+    assert_eq!(pins(&worker, fresh), 0);
+    assert_eq!(worker.deferred_copyouts, [fresh]);
+    assert_eq!(
+        fixture.metrics.host_outbound_deferrals.load(Ordering::Relaxed),
+        2
+    );
+
+    complete_store(&mut worker, waiting, true);
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 3);
+    assert_eq!(fake_store(&mut worker).stored[2].id, fresh);
+    assert_eq!(pins(&worker, fresh), 1);
+    assert!(worker.deferred_copyouts.is_empty());
+    assert_eq!(
+        fixture.metrics.host_outbound_deferrals.load(Ordering::Relaxed),
+        2
+    );
+}
+
+#[test]
+fn headroom_deferral_preserves_slab_retry_reason() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 3;
+    fixture.config.limits.max_sequence_tokens = 192;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.extend([Retry(StoreReason::Slabs), Queued]);
+    worker.attach_store(Some(Box::new(store)));
+    let retried = unpinned_checkpoint(&mut worker, 0, 64);
+
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 1);
+    assert_eq!(worker.deferred_stores, [(retried, StoreReason::Slabs)]);
+
+    let (incoming, _generation) = fixture.incoming(vec![9; 150], 4);
+    worker.pending.push_back(incoming);
+    fake_store(&mut worker).progress += 1;
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 1);
+    assert!(worker.deferred_stores.is_empty());
+    assert_eq!(worker.deferred_copyouts, [retried]);
+    assert_eq!(pins(&worker, retried), 0);
+    assert_eq!(
+        fixture.metrics.copyout_headroom_deferrals.load(Ordering::Relaxed),
+        1
+    );
+
+    worker.pending.clear();
+    fake_store(&mut worker).retry_slabs_ready = Some(std::collections::HashSet::new());
+    worker.service_store().unwrap();
+    assert_eq!(fake_store(&mut worker).stored.len(), 1);
+    assert_eq!(worker.deferred_stores, [(retried, StoreReason::Slabs)]);
+    assert!(worker.deferred_copyouts.is_empty());
+    assert_eq!(
+        fixture.metrics.host_retry_abandoned[StoreReason::Slabs as usize].load(Ordering::Relaxed),
+        0
+    );
+
+    fake_store(&mut worker).retry_slabs_ready = Some([retried].into_iter().collect());
+    fake_store(&mut worker).progress += 1;
+    assert!(worker.service_store().unwrap());
+    {
+        let store = fake_store(&mut worker);
+        assert_eq!(store.stored.len(), 2);
+        assert_eq!(store.stored[1].id, retried);
+    }
+    assert_eq!(pins(&worker, retried), 1);
+    assert_eq!(
+        fixture.metrics.host_retry_success.load(Ordering::Relaxed),
+        1
+    );
+    assert!(worker.deferred_stores.is_empty());
+    assert!(worker.deferred_copyouts.is_empty());
+}
+
+#[test]
+fn evicted_headroom_deferred_retry_reason_is_abandoned() {
+    use flare_selene::{StoreOutcome::*, StoreReason};
+    let mut fixture = Fixture::new();
+    fixture.config.limits.pages = 3;
+    fixture.config.limits.max_sequence_tokens = 192;
+    let (_sender, receiver) = mpsc::channel();
+    let mut worker = fixture.worker(receiver);
+    let mut store = FakeStore::new(None);
+    store.store_outcomes.extend([Retry(StoreReason::Slabs)]);
+    worker.attach_store(Some(Box::new(store)));
+    let retried = unpinned_checkpoint(&mut worker, 0, 64);
+
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 1);
+    assert_eq!(worker.deferred_stores, [(retried, StoreReason::Slabs)]);
+
+    let (incoming, _generation) = fixture.incoming(vec![9; 150], 4);
+    worker.pending.push_back(incoming);
+    fake_store(&mut worker).progress += 1;
+    assert!(worker.service_store().unwrap());
+    assert_eq!(fake_store(&mut worker).stored.len(), 1);
+    assert!(worker.deferred_stores.is_empty());
+    assert_eq!(worker.deferred_copyouts, [retried]);
+    assert_eq!(pins(&worker, retried), 0);
+
+    let _ = worker.admit().unwrap();
+    assert!(worker.scheduler.cache().checkpoint(retried).is_err());
+    worker.service_store().unwrap();
+    assert!(worker.deferred_copyouts.is_empty());
+    assert!(worker.deferred_stores.is_empty());
+    assert_eq!(fake_store(&mut worker).stored.len(), 1);
+    assert_eq!(
+        fixture.metrics.host_retry_abandoned[StoreReason::Slabs as usize].load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        fixture.metrics.host_retry_success.load(Ordering::Relaxed),
+        0
+    );
+}
+
 fn enable_core_parameter(config: &mut ModelConfig) {
     config.contract.core_parameters = vec![crate::model::contract::CoreParameter {
         name: "gain".into(),
@@ -12623,8 +12947,10 @@ fn service_store_skips_unready_slab_retries_without_starving_ready_ones() {
     assert!(worker.deferred_copyouts.is_empty());
     assert_eq!(worker.deferred_stores, [(large, StoreReason::Slabs)]);
 
-    // Once slabs free up and headroom returns, `large` wakes up and succeeds.
+    // Once slabs free up, `small`'s copy completes, and headroom returns, `large`
+    // wakes up and succeeds.
     worker.pending.clear();
+    complete_store(&mut worker, small, true);
     fake_store(&mut worker).retry_slabs_ready = Some([large].into_iter().collect());
     fake_store(&mut worker).progress += 1;
     assert!(worker.service_store().unwrap());

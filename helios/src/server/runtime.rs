@@ -111,6 +111,13 @@ pub enum GenerationEvent {
     Error(Error),
 }
 
+/// Unconditionally bound worker-submitted Queued publications holding copy-out
+/// pins so cached snapshots stay evictable for a later admission; publications
+/// may be queued before that admission arrives. Store-reported
+/// `outbound_in_flight` can include non-pinned store-internal work (disk
+/// writes, deferred memory copies) and is only used for urgency/metrics.
+const MAX_OUTBOUND_PUBLICATIONS: usize = 1;
+
 const OUTCOME_PENDING: u8 = 0;
 const OUTCOME_GENERATED: u8 = 1;
 const OUTCOME_READER_DROPPED: u8 = 2;
@@ -1650,6 +1657,12 @@ struct Worker<'a> {
     deferred_stores: Vec<(crate::cache::CheckpointId, flare_selene::StoreReason)>,
     store_progress: u64,
     deferred_copyouts: Vec<crate::cache::CheckpointId>,
+    /// Preserves store-retry reasons across copy-out deferrals so
+    /// `can_retry_slabs` and retry accounting still apply when headroom returns.
+    deferred_copyout_reasons: HashMap<crate::cache::CheckpointId, flare_selene::StoreReason>,
+    /// Worker-submitted Queued publications currently holding copy-out pins
+    /// (insert on Queued, remove on Stored/Deferred).
+    queued_publications: HashSet<crate::cache::CheckpointId>,
     copyout_resources: Option<CopyoutResources>,
     /// The checkpoint each served export pins, until its `ExportEnded`: the only
     /// place an export's pin is released.
@@ -1711,6 +1724,8 @@ impl<'a> Worker<'a> {
             deferred_stores: Vec::new(),
             store_progress: 0,
             deferred_copyouts: Vec::new(),
+            deferred_copyout_reasons: HashMap::new(),
+            queued_publications: HashSet::new(),
             copyout_resources: None,
             exports: HashMap::new(),
             pending: VecDeque::with_capacity(queue_capacity),
@@ -3788,10 +3803,12 @@ impl<'a> Worker<'a> {
                     }
                     self.metrics.host_retry_abandoned[5]
                         .fetch_add(u64::from(result.is_err()), Ordering::Relaxed);
+                    self.queued_publications.remove(&checkpoint);
                     self.scheduler.unpin_checkpoint(checkpoint)?;
                     released = true;
                 }
                 StoreEvent::Deferred { checkpoint, reason } => {
+                    self.queued_publications.remove(&checkpoint);
                     self.scheduler.unpin_checkpoint(checkpoint)?;
                     released = true;
                     if !self.deferred_stores.iter().any(|(id, _)| *id == checkpoint) {
@@ -3945,17 +3962,36 @@ impl<'a> Worker<'a> {
             deferred_copyouts.iter().copied().collect();
         let mut seen_copyouts = HashSet::new();
         for id in deferred_copyouts {
-            if !pending.at.contains_key(&id)
-                && !seen_waiting.contains(&id)
-                && let Some(publication) = self.scheduler.publication(id)
-            {
-                if retry_copyouts {
-                    pending.claim(publication, None, false);
-                } else if seen_copyouts.insert(id) {
-                    self.deferred_copyouts.push(id);
+            let prior_retry = self.deferred_copyout_reasons.get(&id).copied();
+            if let Some(&idx) = pending.at.get(&id) {
+                if let Some(reason) = self.deferred_copyout_reasons.remove(&id)
+                    && pending.list[idx].prior_retry.is_none()
+                {
+                    pending.list[idx].prior_retry = Some(reason);
                 }
+                continue;
+            }
+            if seen_waiting.contains(&id) {
+                self.deferred_copyout_reasons.remove(&id);
+                continue;
+            }
+            let Some(publication) = self.scheduler.publication(id) else {
+                if let Some(reason) = self.deferred_copyout_reasons.remove(&id) {
+                    self.metrics.host_retry_abandoned[reason as usize]
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                continue;
+            };
+            if retry_copyouts {
+                self.deferred_copyout_reasons.remove(&id);
+                pending.claim(publication, prior_retry, false);
+            } else if seen_copyouts.insert(id) {
+                self.deferred_copyouts.push(id);
             }
         }
+        // Deferred retries keep their place ahead of fresh offers when the
+        // outbound publication bound limits how many can be submitted per pass.
+        pending.list.sort_by_key(|pending| pending.fresh);
         for PendingStore {
             mut publication,
             prior_retry,
@@ -3973,9 +4009,30 @@ impl<'a> Worker<'a> {
             }
             let next = next_admission(&self.scheduler, &self.parked, &self.pending);
             if !self.scheduler.export_fits(publication.id, next) {
+                if let Some(reason) = prior_retry {
+                    self.deferred_copyout_reasons.insert(publication.id, reason);
+                }
                 if !prev_deferred_copyouts.contains(&publication.id) {
                     self.metrics
                         .copyout_headroom_deferrals
+                        .fetch_add(1, Ordering::Relaxed);
+                    progress = true;
+                }
+                if seen_copyouts.insert(publication.id) {
+                    self.deferred_copyouts.push(publication.id);
+                }
+                continue;
+            }
+            if self.queued_publications.len() >= MAX_OUTBOUND_PUBLICATIONS {
+                if let Some(reason) = prior_retry {
+                    if seen_waiting.insert(publication.id) {
+                        waiting.push((publication.id, reason));
+                    }
+                    continue;
+                }
+                if !prev_deferred_copyouts.contains(&publication.id) {
+                    self.metrics
+                        .host_outbound_deferrals
                         .fetch_add(1, Ordering::Relaxed);
                     progress = true;
                 }
@@ -4026,6 +4083,7 @@ impl<'a> Worker<'a> {
                 self.metrics.host_store_outcome(outcome);
                 match outcome {
                     StoreOutcome::Queued => {
+                        self.queued_publications.insert(publication.id);
                         self.store_outbound_in_flight += 1;
                         progress = true;
                     }
